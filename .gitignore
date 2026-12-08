@@ -1,0 +1,50 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / build intermediates
+.Python
+build/
+dist/
+develop-eggs/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Release deliverables (keep directory README tracked only)
+release/*
+!release/README.md
+
+# Local development runtime & embedded interpreter
+runtime/
+python/
+venv/
+env/
+ENV/
+.venv/
+
+# Generated logs & runtime artifacts
+bridge.log
+*.log
+GEMINI.md
+tmp/
+wechatauto_logs/
+wechat-inbound/
+config/config.json
+config/sessions.json
+data/
+memes/

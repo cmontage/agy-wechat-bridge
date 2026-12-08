@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Antigravity WeChat Bridge
+GenericName=WeChat AI Bridge
+Comment=Antigravity WeChat Bridge Desktop Console
+Exec=/usr/bin/agy-wechat-bridge
+Terminal=false
+Categories=Network;Chat;Utility;
+StartupNotify=true

@@ -558,15 +558,7 @@ pub fn decrypt_page(
     Ok(out)
 }
 
-pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool) -> bool {
-    let mut f = match File::open(db_path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut page1 = [0u8; PAGE_SZ];
-    if f.read_exact(&mut page1).is_err() {
-        return false;
-    }
+pub fn verify_key_on_page1(page1: &[u8; PAGE_SZ], key_material: &[u8], is_passphrase: bool) -> bool {
     if &page1[..16] == SQLITE_MAGIC {
         return true;
     }
@@ -579,13 +571,66 @@ pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool
     } else {
         key_material[..32].to_vec()
     };
-    if !verify_page1_hmac_sha512(&aes_key, &page1) {
+    if !verify_page1_hmac_sha512(&aes_key, page1) {
         return false;
     }
-    match decrypt_page(key_material, &page1, 1, is_passphrase, salt) {
+    match decrypt_page(key_material, page1, 1, is_passphrase, salt) {
         Ok(plain1) => is_valid_sqlite_page1_header(&plain1),
         Err(_) => false,
     }
+}
+
+pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool) -> bool {
+    let mut f = match File::open(db_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut page1 = [0u8; PAGE_SZ];
+    if f.read_exact(&mut page1).is_err() {
+        return false;
+    }
+    verify_key_on_page1(&page1, key_material, is_passphrase)
+}
+
+/// Scan a 4-byte aligned memory region for SQLCipher 4 / WCDB `codec_ctx` struct field signatures.
+/// Returns byte offsets in `buf` deduplicated within 64-byte windows.
+pub fn find_sqlcipher_struct_offsets(buf: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    if buf.len() < 16 {
+        return offsets;
+    }
+    let mut i = 0usize;
+    while i + 16 <= buf.len() {
+        let w0 = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+        let hit = if w0 == 256_000 {
+            let w1 = u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+            w1 == 2
+        } else if w0 == 4096 {
+            let w1 = u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+            let w2 = u32::from_le_bytes([buf[i + 8], buf[i + 9], buf[i + 10], buf[i + 11]]);
+            (w1 == 80 && w2 == 64) || w1 == 48
+        } else if w0 == 16 {
+            let w1 = u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
+            let w2 = u32::from_le_bytes([buf[i + 8], buf[i + 9], buf[i + 10], buf[i + 11]]);
+            let w3 = u32::from_le_bytes([buf[i + 12], buf[i + 13], buf[i + 14], buf[i + 15]]);
+            w1 == 32 && w2 == 16 && w3 == 16
+        } else {
+            false
+        };
+        if hit {
+            if offsets
+                .last()
+                .map(|&prev| i.saturating_sub(prev) >= 64)
+                .unwrap_or(true)
+            {
+                offsets.push(i);
+            }
+            i += 16;
+            continue;
+        }
+        i += 4;
+    }
+    offsets
 }
 
 fn read_wal_frames(wal_path: &Path) -> HashMap<usize, Vec<u8>> {
@@ -1492,6 +1537,30 @@ mod tests {
         assert!(cands
             .iter()
             .any(|c| c.kind == CandidateKind::WcdbMarker && c.bytes == wcdb_key));
+    }
+
+    #[test]
+    fn test_find_sqlcipher_struct_offsets() {
+        let mut buf = vec![0u8; 512];
+        // Struct A at offset 32: kdf_iter=256000, fast_kdf_iter=2, and within 64B (at 48): page_sz=4096, reserve_sz=80, hmac_sz=64
+        buf[32..36].copy_from_slice(&256_000u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&2u32.to_le_bytes());
+        buf[48..52].copy_from_slice(&4096u32.to_le_bytes());
+        buf[52..56].copy_from_slice(&80u32.to_le_bytes());
+        buf[56..60].copy_from_slice(&64u32.to_le_bytes());
+
+        // Struct B at offset 200: kdf_salt_sz=16, key_sz=32, iv_sz=16, block_sz=16
+        buf[200..204].copy_from_slice(&16u32.to_le_bytes());
+        buf[204..208].copy_from_slice(&32u32.to_le_bytes());
+        buf[208..212].copy_from_slice(&16u32.to_le_bytes());
+        buf[212..216].copy_from_slice(&16u32.to_le_bytes());
+
+        // Struct C at offset 320: page_sz=4096, reserve_sz=48
+        buf[320..324].copy_from_slice(&4096u32.to_le_bytes());
+        buf[324..328].copy_from_slice(&48u32.to_le_bytes());
+
+        let offs = find_sqlcipher_struct_offsets(&buf);
+        assert_eq!(offs, vec![32, 200, 320]);
     }
 
     #[test]

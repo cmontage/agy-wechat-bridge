@@ -4,7 +4,8 @@ use crate::bridge::db_locator::{
 };
 use crate::bridge::sqlcipher::{
     collect_db_files, derive_sqlcipher4_key, extract_candidates_from_memory_slice, find_account_dirs,
-    read_db_salt, verify_key_on_db, CandidateKind, WeChatKeyStore,
+    find_sqlcipher_struct_offsets, read_db_salt, verify_key_on_db, verify_key_on_page1,
+    CandidateKind, WeChatKeyStore, PAGE_SZ,
 };
 use crate::core::platform_detect::{detect_platform, which_exists};
 use crate::core::runtime_paths;
@@ -147,10 +148,47 @@ struct ScanStats {
     salt_hex_cands: usize,
     binary_cands: usize,
     wcdb_cands: usize,
+    codec_structs: usize,
+    ptr_keys_tested: usize,
     passphrase_checks: usize,
     elapsed_ms: u128,
     timed_out: bool,
     mem_error: Option<String>,
+}
+
+fn find_valid_range_end(ranges: &[(u64, u64)], addr: u64, min_len: u64) -> Option<u64> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let idx = ranges.partition_point(|&(s, _)| s <= addr);
+    if idx == 0 {
+        return None;
+    }
+    let (s, e) = ranges[idx - 1];
+    if addr >= s && addr.saturating_add(min_len) <= e {
+        Some(e)
+    } else {
+        None
+    }
+}
+
+fn read_mem_at(
+    mem_f: &mut fs::File,
+    ranges: &[(u64, u64)],
+    addr: u64,
+    want_len: usize,
+) -> Option<Vec<u8>> {
+    let range_end = find_valid_range_end(ranges, addr, 32)?;
+    let avail = (range_end - addr) as usize;
+    let take = want_len.min(avail).max(32);
+    if mem_f.seek(SeekFrom::Start(addr)).is_err() {
+        return None;
+    }
+    let mut buf = vec![0u8; take];
+    if mem_f.read_exact(&mut buf).is_err() {
+        return None;
+    }
+    Some(buf)
 }
 
 fn split_wechat_pids_by_db_handle(pids: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
@@ -201,6 +239,8 @@ fn scan_process_memory_with_stats(
         salt_hex_cands: 0,
         binary_cands: 0,
         wcdb_cands: 0,
+        codec_structs: 0,
+        ptr_keys_tested: 0,
         passphrase_checks: 0,
         elapsed_ms: 0,
         timed_out: false,
@@ -258,6 +298,12 @@ fn scan_process_memory_with_stats(
     regions.sort_by_key(|r| (r.0, r.1));
     stats.regions_total = regions.len();
 
+    let mut valid_ranges: Vec<(u64, u64)> = regions
+        .iter()
+        .map(|&(_, start, sz)| (start, start.saturating_add(sz)))
+        .collect();
+    valid_ranges.sort_by_key(|r| r.0);
+
     let mut mem_f = match fs::File::open(format!("/proc/{}/mem", pid)) {
         Ok(f) => f,
         Err(_) => {
@@ -271,13 +317,21 @@ fn scan_process_memory_with_stats(
     };
 
     let mut db_salts: Vec<(String, [u8; 16], String)> = Vec::new();
+    let mut db_page1s: Vec<(String, [u8; PAGE_SZ])> = Vec::new();
     for (rel, full) in db_files {
         if let Some(salt) = read_db_salt(full) {
             db_salts.push((rel.clone(), salt, hex::encode(salt)));
         }
+        if let Ok(mut f) = fs::File::open(full) {
+            let mut p1 = [0u8; PAGE_SZ];
+            if f.read_exact(&mut p1).is_ok() {
+                db_page1s.push((rel.clone(), p1));
+            }
+        }
     }
 
     const MAX_PASSPHRASE_CHECKS: usize = 16;
+    let mut visited_ptrs: HashSet<u64> = HashSet::new();
 
     for (_prio, start, sz) in regions {
         if found.len() >= db_files.len() {
@@ -297,6 +351,84 @@ fn scan_process_memory_with_stats(
         stats.regions_scanned += 1;
         stats.bytes_scanned += sz;
 
+        // Pass A: SQLCipher 4 / WCDB codec_ctx struct signature + 2-level pointer chasing
+        let struct_offsets = find_sqlcipher_struct_offsets(&buf);
+        stats.codec_structs += struct_offsets.len();
+        for off in struct_offsets {
+            if found.len() >= db_files.len() || t0.elapsed().as_secs() >= budget_secs {
+                break;
+            }
+            let ws = off.saturating_sub(128);
+            let we = (off + 256).min(buf.len());
+            // Align `pos` to 8 bytes relative to virtual address (`start`)
+            let mut pos = ws + ((8 - ((start as usize + ws) & 7)) & 7);
+            while pos + 8 <= we {
+                let p1 = u64::from_le_bytes([
+                    buf[pos],
+                    buf[pos + 1],
+                    buf[pos + 2],
+                    buf[pos + 3],
+                    buf[pos + 4],
+                    buf[pos + 5],
+                    buf[pos + 6],
+                    buf[pos + 7],
+                ]);
+                pos += 8;
+                if (p1 & 3) != 0 || !visited_ptrs.insert(p1) {
+                    continue;
+                }
+                let Some(d1) = read_mem_at(&mut mem_f, &valid_ranges, p1, 96) else {
+                    continue;
+                };
+                if d1.len() >= 32 && d1[..32] != [0u8; 32] {
+                    stats.ptr_keys_tested += 1;
+                    for (rel, p1_bytes) in &db_page1s {
+                        if !found.contains_key(rel)
+                            && verify_key_on_page1(p1_bytes, &d1[..32], false)
+                        {
+                            found.insert(rel.clone(), hex::encode(&d1[..32]));
+                        }
+                    }
+                }
+                // Depth 2: follow pointers inside p1 (e.g. codec_ctx -> cipher_ctx *read_ctx -> *key)
+                let mut inner = 0usize;
+                while inner + 8 <= d1.len() {
+                    let p2 = u64::from_le_bytes([
+                        d1[inner],
+                        d1[inner + 1],
+                        d1[inner + 2],
+                        d1[inner + 3],
+                        d1[inner + 4],
+                        d1[inner + 5],
+                        d1[inner + 6],
+                        d1[inner + 7],
+                    ]);
+                    inner += 8;
+                    if (p2 & 3) != 0 || !visited_ptrs.insert(p2) {
+                        continue;
+                    }
+                    let Some(d2) = read_mem_at(&mut mem_f, &valid_ranges, p2, 32) else {
+                        continue;
+                    };
+                    if d2.len() >= 32 && d2[..32] != [0u8; 32] {
+                        stats.ptr_keys_tested += 1;
+                        for (rel, p1_bytes) in &db_page1s {
+                            if !found.contains_key(rel)
+                                && verify_key_on_page1(p1_bytes, &d2[..32], false)
+                            {
+                                found.insert(rel.clone(), hex::encode(&d2[..32]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if found.len() >= db_files.len() {
+            break;
+        }
+
+        // Pass B: Direct literal / salt-anchored LUT scan
         let candidates = extract_candidates_from_memory_slice(&buf, &db_salts);
         for cand in candidates {
             match cand.kind {
@@ -310,18 +442,17 @@ fn scan_process_memory_with_stats(
                 if found.contains_key(rel) {
                     continue;
                 }
-                if let Some(full) = db_files.get(rel) {
-                    // Targeted candidates only ever use fast raw-AES + 2-iter HMAC verification
-                    if verify_key_on_db(full, &cand.bytes, false) {
+                if let Some((_, p1_bytes)) = db_page1s.iter().find(|(r, _)| r == rel) {
+                    if verify_key_on_page1(p1_bytes, &cand.bytes, false) {
                         found.insert(rel.clone(), hex::encode(&cand.bytes));
                     }
                 }
             } else {
-                for (rel, full) in db_files {
+                for (rel, p1_bytes) in &db_page1s {
                     if found.contains_key(rel) {
                         continue;
                     }
-                    if verify_key_on_db(full, &cand.bytes, false) {
+                    if verify_key_on_page1(p1_bytes, &cand.bytes, false) {
                         found.insert(rel.clone(), hex::encode(&cand.bytes));
                     }
                 }
@@ -453,8 +584,14 @@ pub fn run_debug_scan_keys_cli(db_dir_override: Option<&str>) -> i32 {
             st.timed_out
         );
         println!(
-            "  Candidates: pragma={}, salt_hex={}, binary={}, wcdb={}, pbkdf2_checks={}",
-            st.pragma_cands, st.salt_hex_cands, st.binary_cands, st.wcdb_cands, st.passphrase_checks
+            "  Candidates: codec_structs={}, ptr_keys={}, pragma={}, salt_hex={}, binary={}, wcdb={}, pbkdf2_checks={}",
+            st.codec_structs,
+            st.ptr_keys_tested,
+            st.pragma_cands,
+            st.salt_hex_cands,
+            st.binary_cands,
+            st.wcdb_cands,
+            st.passphrase_checks
         );
         if let Some(ref err) = st.mem_error {
             println!("  Note/Err: {}", err);

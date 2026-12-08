@@ -20,6 +20,13 @@ pub struct ActionResult {
 }
 
 #[derive(Serialize)]
+pub struct ExtractKeyResult {
+    pub ok: bool,
+    pub needs_restart: bool,
+    pub message: String,
+}
+
+#[derive(Serialize)]
 pub struct RuntimePathsInfo {
     pub data_dir: String,
     pub diary_dir: String,
@@ -398,11 +405,20 @@ pub async fn import_sqlcipher_keys(
 }
 
 #[tauri::command]
-pub async fn extract_sqlcipher_keys(state: tauri::State<'_, AppState>) -> Result<ActionResult, String> {
+pub async fn extract_sqlcipher_keys(
+    state: tauri::State<'_, AppState>,
+    allow_restart_wechat: Option<bool>,
+) -> Result<ExtractKeyResult, String> {
     let coord = state.coordinator.clone();
+    let allow_restart = allow_restart_wechat.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        let (ok, message) = coord.wechat_worker.extract_sqlcipher_keys();
-        ActionResult { ok, message }
+        let (ok, needs_restart, message) =
+            coord.wechat_worker.extract_sqlcipher_keys(allow_restart);
+        ExtractKeyResult {
+            ok,
+            needs_restart,
+            message,
+        }
     })
     .await
     .map_err(|e| e.to_string())

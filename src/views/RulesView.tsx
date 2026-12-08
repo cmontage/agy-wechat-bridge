@@ -22,6 +22,8 @@ export function RulesView() {
   const [memeProb, setMemeProb] = useState(35);
   const [repeatEnabled, setRepeatEnabled] = useState(true);
   const [repeatMode, setRepeatMode] = useState("random");
+  const [proactiveEnabled, setProactiveEnabled] = useState(false);
+  const [proactiveIntervalMin, setProactiveIntervalMin] = useState(30);
 
   const [pickerTarget, setPickerTarget] = useState<null | "masters" | "whitelist" | "groups">(null);
   const [toast, setToast] = useState("");
@@ -49,6 +51,10 @@ export function RulesView() {
       const rb = g.repeat_buster || {};
       setRepeatEnabled(rb.enabled ?? true);
       setRepeatMode(rb.mode || "random");
+
+      const pc = g.proactive_chat || {};
+      setProactiveEnabled(pc.enabled ?? false);
+      setProactiveIntervalMin(pc.interval_minutes ?? 30);
 
       const m = cfg.memes || {};
       setMemeEnabled(m.enabled ?? true);
@@ -90,6 +96,11 @@ export function RulesView() {
         max_replies_per_hour: Number(maxPerHour) || 6,
         diary_enabled: diaryEnabled,
         diary_dir: diaryDir.trim(),
+        proactive_chat: {
+          ...(curGroup.proactive_chat || {}),
+          enabled: proactiveEnabled,
+          interval_minutes: Math.max(1, Number(proactiveIntervalMin) || 30),
+        },
         repeat_buster: {
           ...curRb,
           enabled: repeatEnabled,
@@ -298,6 +309,29 @@ export function RulesView() {
               <option value="roast_only" className="bg-[#0b1322]">仅吐槽</option>
               <option value="echo_only" className="bg-[#0b1322]">仅复读</option>
             </select>
+          </div>
+
+          <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <label className="flex items-center gap-2 text-white cursor-pointer">
+              <input
+                type="checkbox"
+                checked={proactiveEnabled}
+                onChange={(e) => setProactiveEnabled(e.target.checked)}
+                className="accent-[#e4b863] w-4 h-4"
+              />
+              群聊主动搭话（含 01:00–07:00 夜间静默与上下文识图）
+            </label>
+            <div className="flex items-center gap-1.5 text-[#7c9cc4]">
+              <span>基础间隔</span>
+              <input
+                type="number"
+                min={1}
+                value={proactiveIntervalMin}
+                onChange={(e) => setProactiveIntervalMin(Number(e.target.value))}
+                className="glass-input w-16 px-2 py-1 text-xs text-center"
+              />
+              <span>分钟</span>
+            </div>
           </div>
         </div>
       </div>

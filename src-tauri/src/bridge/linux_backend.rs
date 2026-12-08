@@ -4,8 +4,8 @@ use crate::bridge::db_locator::{
 };
 use crate::bridge::sqlcipher::{
     collect_db_files, derive_sqlcipher4_key, extract_candidates_from_memory_slice, find_account_dirs,
-    find_sqlcipher_struct_offsets, read_db_salt, verify_key_on_db, verify_key_on_page1,
-    CandidateKind, WeChatKeyStore, PAGE_SZ,
+    find_sqlcipher_struct_offsets, read_db_salt, try_derive_verified_key_for_db,
+    verify_key_on_db, verify_key_on_page1, CandidateKind, WeChatKeyStore, PAGE_SZ,
 };
 use crate::core::platform_detect::{detect_platform, which_exists};
 use crate::core::runtime_paths;
@@ -664,13 +664,93 @@ pub fn run_privileged_key_extract_cli(out_json_path: &str, db_dir_override: Opti
     0
 }
 
+pub struct KeyExtractOutcome {
+    pub ok: bool,
+    pub needs_restart: bool,
+    pub message: String,
+}
+
+fn try_import_wxextract_cache(
+    key_store: &WeChatKeyStore,
+    db_files: &BTreeMap<String, PathBuf>,
+) -> Option<(bool, String)> {
+    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            dirs_to_check.push(PathBuf::from(xdg).join("wxextract"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_check.push(home.join(".local").join("share").join("wxextract"));
+    }
+    for dir in dirs_to_check {
+        for fname in ["passphrase.json", "all_keys.json"] {
+            let p = dir.join(fname);
+            if p.is_file() {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    let (ok, msg) = key_store.import_keys(&raw, Some(db_files));
+                    if ok {
+                        return Some((
+                            true,
+                            format!("已从本地缓存 {} 自动导入 ({})", p.display(), msg),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn key_store_covers_db(
+    key_store: &WeChatKeyStore,
+    db_files: &BTreeMap<String, PathBuf>,
+) -> usize {
+    let mut ok_cnt = 0usize;
+    for (rel, full) in db_files {
+        if let Some((mat, is_pp)) = key_store.get_key_for_db(rel) {
+            if let Some(derived) = try_derive_verified_key_for_db(full, &mat, is_pp) {
+                if is_pp {
+                    let mut one = BTreeMap::new();
+                    one.insert(rel.clone(), hex::encode(derived));
+                    key_store.set_db_keys(one, "", "");
+                }
+                ok_cnt += 1;
+            }
+        }
+    }
+    ok_cnt
+}
+
+pub fn run_debug_find_hook_cli() -> i32 {
+    println!("=== AGY WeChat Bridge Linux ELF Hook Finder ===");
+    let Some(bin) = crate::bridge::linux_ptrace::locate_wechat_binary() else {
+        println!("✘ 未找到微信 Linux 主程序 (如 /opt/wechat/wechat)");
+        return 2;
+    };
+    println!("✔ 微信主程序: {}", bin.display());
+    match crate::bridge::linux_ptrace::find_wcdb_cipher_hook_offset(&bin) {
+        Ok(off) => {
+            println!("✔ 定位 WCDB Cipher Hook 偏移: 0x{:x}", off);
+            0
+        }
+        Err(e) => {
+            println!("✘ 定位失败: {}", e);
+            1
+        }
+    }
+}
+
 pub fn ensure_keys_for_db(
     key_store: &WeChatKeyStore,
     db_files: &BTreeMap<String, PathBuf>,
 ) -> (bool, String) {
+    if let Some((true, msg)) = try_import_wxextract_cache(key_store, db_files) {
+        return (true, msg);
+    }
     let pids = select_target_wechat_pids();
     if pids.is_empty() {
-        return (false, "未检测到正在运行的 Linux 微信进程，请先登录微信".to_string());
+        return (false, "未检测到正在运行的 Linux 微信进程，请先登录微信或前往「系统诊断」自动提取密钥".to_string());
     }
     let mut merged = BTreeMap::new();
     let mut last_err = None;
@@ -692,12 +772,76 @@ pub fn ensure_keys_for_db(
     (
         false,
         last_err.unwrap_or_else(|| {
-            "未能自动获取密钥（可能是 yama ptrace 限制），请点击「自动提取密钥」(pkexec) 或手动导入密钥".to_string()
+            "微信 4.1+ 内存未保留明文密钥，请前往「系统诊断」点击「自动提取」通过内置 ptrace 断点捕获".to_string()
         }),
     )
 }
 
-pub fn extract_keys_via_pkexec(
+pub fn extract_keys_smart(
+    key_store: &WeChatKeyStore,
+    db_files: &BTreeMap<String, PathBuf>,
+    db_dir: &Path,
+    allow_restart_wechat: bool,
+) -> KeyExtractOutcome {
+    let existing = key_store_covers_db(key_store, db_files);
+    if existing > 0 {
+        return KeyExtractOutcome {
+            ok: true,
+            needs_restart: false,
+            message: format!("当前已缓存并校验通过 {} 个数据库密钥，无需重复提取", existing),
+        };
+    }
+
+    if let Some((_, msg)) = try_import_wxextract_cache(key_store, db_files) {
+        return KeyExtractOutcome {
+            ok: true,
+            needs_restart: false,
+            message: msg,
+        };
+    }
+
+    let Some(wechat_bin) = crate::bridge::linux_ptrace::locate_wechat_binary() else {
+        let (ok, msg) = extract_keys_via_pkexec(key_store, db_files, db_dir);
+        return KeyExtractOutcome {
+            ok,
+            needs_restart: false,
+            message: msg,
+        };
+    };
+
+    if !allow_restart_wechat {
+        return KeyExtractOutcome {
+            ok: false,
+            needs_restart: true,
+            message: format!(
+                "未在本地缓存中找到可用密钥。微信 4.1+ 需使用内置 ptrace 断点短暂重启 {}，并在弹窗后点击绿色「进入微信」完成捕获（无需 root/sudo 密码）。",
+                wechat_bin.display()
+            ),
+        };
+    }
+
+    match crate::bridge::linux_ptrace::capture_passphrase_via_ptrace(&wechat_bin, db_files, 90) {
+        Ok((passphrase, derived_map)) => {
+            let count = derived_map.len();
+            key_store.set_db_keys(derived_map, "", &passphrase);
+            KeyExtractOutcome {
+                ok: true,
+                needs_restart: false,
+                message: format!(
+                    "内置 ptrace 断点成功捕获主密钥并派生 {} 个数据库密钥！",
+                    count
+                ),
+            }
+        }
+        Err(e) => KeyExtractOutcome {
+            ok: false,
+            needs_restart: false,
+            message: format!("内置 ptrace 提取失败: {}", e),
+        },
+    }
+}
+
+fn extract_keys_via_pkexec(
     key_store: &WeChatKeyStore,
     db_files: &BTreeMap<String, PathBuf>,
     db_dir: &Path,

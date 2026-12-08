@@ -1,4 +1,5 @@
 use crate::bridge::db_locator::DbDirResolution;
+use crate::bridge::media_resolver;
 use crate::bridge::parsers;
 use crate::bridge::sqlcipher::{
     spawn_listener, ChatItem, WeChatDb, WeChatKeyStore, WeChatMessage,
@@ -6,6 +7,7 @@ use crate::bridge::sqlcipher::{
 use crate::core::config_manager::ConfigManager;
 use rand::Rng;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -164,23 +166,81 @@ impl WeChatWorker {
         self.key_store.import_keys(raw_text, None)
     }
 
-    pub fn extract_sqlcipher_keys(&self) -> (bool, String) {
+    pub fn extract_sqlcipher_keys(&self, allow_restart_wechat: bool) -> (bool, bool, String) {
         let db_opt = self.db.read().unwrap().clone().or_else(|| {
             self.resolve_db_dir()
                 .path
                 .and_then(|d| WeChatDb::open(d, self.key_store.clone()).ok())
         });
         let Some(db) = db_opt else {
-            return (false, "未找到微信数据目录 (xwechat_files)".to_string());
+            return (false, false, "未找到微信数据目录 (xwechat_files)".to_string());
         };
         #[cfg(target_os = "linux")]
         {
-            os_backend::extract_keys_via_pkexec(&self.key_store, &db.db_files, &db.db_dir)
+            let res = os_backend::extract_keys_smart(
+                &self.key_store,
+                &db.db_files,
+                &db.db_dir,
+                allow_restart_wechat,
+            );
+            (res.ok, res.needs_restart, res.message)
         }
         #[cfg(target_os = "windows")]
         {
-            os_backend::ensure_keys_for_db(&self.key_store, &db.db_files)
+            let _ = allow_restart_wechat;
+            let (ok, msg) = os_backend::ensure_keys_for_db(&self.key_store, &db.db_files);
+            (ok, false, msg)
         }
+    }
+
+    pub fn resolve_message_image(
+        &self,
+        chat_id: &str,
+        local_id: Option<i64>,
+        svrid: &str,
+        create_time: f64,
+        raw_xml: &str,
+        is_emoji: bool,
+    ) -> Option<PathBuf> {
+        if chat_id.is_empty() && raw_xml.is_empty() {
+            return None;
+        }
+        let db_opt = self.db.read().unwrap().clone();
+        let mut resolved_lid = local_id.filter(|&v| v > 0);
+        let mut resolved_ct = create_time;
+        let mut resolved_xml = raw_xml.to_string();
+        let mut resolved_emoji = is_emoji || resolved_xml.contains("<emoji");
+
+        if let Some(ref db) = db_opt {
+            if (resolved_lid.is_none() || resolved_xml.is_empty())
+                && (!svrid.trim().is_empty() || resolved_ct > 0.0)
+            {
+                if let Some(looked) = db.lookup_message_by_svrid(chat_id, svrid, resolved_ct) {
+                    if resolved_lid.is_none() && looked.local_id > 0 {
+                        resolved_lid = Some(looked.local_id);
+                    }
+                    if resolved_ct <= 0.0 && looked.create_time > 0.0 {
+                        resolved_ct = looked.create_time;
+                    }
+                    if resolved_xml.is_empty() && !looked.raw_content.is_empty() {
+                        resolved_xml = looked.raw_content;
+                    }
+                    if looked.local_type == 47 || resolved_xml.contains("<emoji") {
+                        resolved_emoji = true;
+                    }
+                }
+            }
+        }
+
+        let acc_dir = db_opt.as_ref().map(|d| d.account_dir.as_path());
+        media_resolver::resolve_image_for_message(
+            acc_dir,
+            chat_id,
+            resolved_lid,
+            resolved_ct,
+            &resolved_xml,
+            resolved_emoji,
+        )
     }
 
     pub fn get_group_display_names(&self, chatroom_id: &str) -> HashMap<String, String> {
@@ -294,55 +354,74 @@ impl WeChatWorker {
             .unwrap_or_default()
     }
 
-    pub fn get_group_recent_context(
+    pub fn get_recent_context_with_media(
         &self,
         chat_id: &str,
         limit: usize,
         skip_last: bool,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<WeChatMessage>) {
         let fetch_n = limit + if skip_last { 2 } else { 0 } + 4;
         let mut msgs = self.get_recent_messages(chat_id, fetch_n);
         if skip_last && msgs.len() > 1 {
             msgs.pop();
         }
         let my_nick = self.my_nickname.read().unwrap().clone();
+        let my_wxid = self.my_wxid.read().unwrap().clone();
         let mut lines = Vec::new();
+        let mut media_msgs = Vec::new();
+
         for m in msgs {
-            let raw = &m.raw_content;
-            let txt = match m.local_type {
-                3 => "[图片]".to_string(),
-                47 => "[动画表情]".to_string(),
-                34 => "[语音]".to_string(),
-                43 => "[视频]".to_string(),
-                49 => parsers::parse_quote_message(raw)
-                    .map(|q| parsers::clean_message_text(&q.title))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "[卡片/链接]".to_string()),
-                _ => parsers::clean_message_text(raw),
+            let (sid_opt, body) = if chat_id.ends_with("@chatroom") {
+                parsers::extract_group_sender_and_content(&m.raw_content)
+            } else {
+                (None, m.raw_content.clone())
+            };
+            let is_img = media_resolver::is_image_message(m.local_type, &body);
+            let is_emoji = media_resolver::is_emoji_message(m.local_type, &body);
+            let txt = if let Some(summary) = media_resolver::summarize_media_message(m.local_type, &body) {
+                summary
+            } else if m.local_type == 49 {
+                if let Some(q) = parsers::parse_quote_message(&body) {
+                    parsers::clean_message_text(&q.title)
+                } else if let Some(cr) = parsers::parse_chat_record(&body) {
+                    format!("[聊天记录: {}]", cr.title)
+                } else {
+                    media_resolver::summarize_media_message(m.local_type, &body)
+                        .unwrap_or_else(|| "[卡片/链接]".to_string())
+                }
+            } else {
+                parsers::clean_message_text(&body)
             };
             if txt.is_empty() {
                 continue;
             }
-            let (sid_opt, _) = parsers::extract_group_sender_and_content(raw);
-            let sname = if m.status == 2 || m.origin_source == 1 {
+            let is_self = m.status == 2
+                || m.origin_source == 1
+                || (!my_wxid.is_empty() && m.sender_username == my_wxid);
+            let sname = if is_self {
                 if my_nick.is_empty() {
                     "我".to_string()
                 } else {
                     my_nick.clone()
                 }
-            } else if let Some(sid) = sid_opt {
-                self.get_display_name(&sid, Some(chat_id))
+            } else if let Some(ref sid) = sid_opt {
+                self.get_display_name(sid, Some(chat_id))
             } else if !m.sender_username.is_empty() {
                 self.get_display_name(&m.sender_username, Some(chat_id))
-            } else {
+            } else if chat_id.ends_with("@chatroom") {
                 "群友".to_string()
+            } else {
+                self.get_display_name(chat_id, None)
             };
             lines.push(format!("{}：{}", sname, txt));
+            if (is_img || is_emoji) && !is_self {
+                media_msgs.push(m);
+            }
         }
         if lines.len() > limit {
             lines.drain(0..lines.len() - limit);
         }
-        lines
+        (lines, media_msgs)
     }
 
     pub fn is_wechat_logged_out(&self) -> bool {

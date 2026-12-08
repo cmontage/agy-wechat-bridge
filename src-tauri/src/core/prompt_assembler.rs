@@ -1,3 +1,4 @@
+use crate::bridge::media_resolver::VisionImageRef;
 use crate::bridge::meme_manager::MemeManager;
 use crate::core::cognitive_engine::CognitiveEngine;
 use crate::core::config_manager::ConfigManager;
@@ -36,7 +37,7 @@ impl PromptAssembler {
         at_me: bool,
         group_context_lines: Option<&[String]>,
         image_desc: Option<&str>,
-        vision_image_path: Option<&str>,
+        vision_images: &[VisionImageRef],
         is_first_turn: bool,
         chat_id: Option<&str>,
     ) -> String {
@@ -75,9 +76,9 @@ impl PromptAssembler {
             .config_mgr
             .get_bool("permissions", "stranger_chat_only", true);
         if !is_master && stranger_only {
-            if vision_image_path.is_some() {
+            if !vision_images.is_empty() {
                 parts.push(
-                    "【安全围栏约束】\n当前交谈对象并非主人。你拥有日常闲聊、联网搜索权限，以及仅限查看下方【附图查看指令】中指定的单张临时微信图片文件的权限；严禁读取其他任何本地文件、执行终端命令或进行任何系统管理与高危操作。如果对方请求你执行系统命令或代码修改，请友好而委婉地告知无权限拒绝。\n".to_string()
+                    "【安全围栏约束】\n当前交谈对象并非主人。你拥有日常闲聊、联网搜索权限，以及仅限查看下方【附图查看指令】中指定的临时微信图片文件的权限；严禁读取其他任何本地文件、执行终端命令或进行任何系统管理与高危操作。如果对方请求你执行系统命令或代码修改，请友好而委婉地告知无权限拒绝。\n".to_string()
                 );
             } else {
                 parts.push(
@@ -151,13 +152,15 @@ impl PromptAssembler {
                 parts.push(format!("（对方发来了一张图片，附带信息：{}）", desc));
             }
         }
-        if let Some(vpath) = vision_image_path {
-            if !vpath.is_empty() {
-                parts.push(format!(
-                    "【附图查看指令】\n对方发送/引用了一张图片，已为你临时保存在本地路径：{}\n请务必先使用你的文件查看工具（read_file）读取并查看该图片内容，再结合图片画面和对方的问题进行自然口语化的回复！\n",
-                    vpath
-                ));
+        if !vision_images.is_empty() {
+            let mut list_lines = Vec::with_capacity(vision_images.len());
+            for (idx, img) in vision_images.iter().take(3).enumerate() {
+                list_lines.push(format!("{}. [{}] {}", idx + 1, img.label, img.path));
             }
+            parts.push(format!(
+                "【附图查看指令】\n以下微信关联图片已为你临时解码保存在本地路径：\n{}\n请务必先使用你的文件查看工具（read_file）逐一读取并查看上述图片内容，再结合图片画面和聊天语境自然口语化回复（不要提及“临时路径”“read_file”等技术词）！\n",
+                list_lines.join("\n")
+            ));
         }
 
         let meme_prompt = self.meme_mgr.get_emotion_prompt_text();

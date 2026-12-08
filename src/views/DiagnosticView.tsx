@@ -13,6 +13,7 @@ export function DiagnosticView() {
   const [busyCheck, setBusyCheck] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [busyExtract, setBusyExtract] = useState(false);
+  const [confirmRestartPrompt, setConfirmRestartPrompt] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [sendTarget, setSendTarget] = useState("文件传输助手");
   const [sendContent, setSendContent] = useState("这是一条 Antigravity 微信桥接测试消息");
@@ -111,13 +112,23 @@ export function DiagnosticView() {
     }
   };
 
-  const handleExtractKey = async () => {
+  const handleExtractKey = async (allowRestart = false) => {
     if (busyExtract) return;
     setBusyExtract(true);
-    setActionNotice({ ok: true, text: "正在扫描进程内存 / 调用提权提取 SQLCipher 密钥..." });
-    setEnvLines(["正在扫描进程内存 / 调用提权提取 SQLCipher 密钥..."]);
+    setConfirmRestartPrompt(null);
+    const pendingMsg = allowRestart
+      ? "已重启微信并挂载内置 ptrace 断点，请在弹出的微信窗口中点击绿色「进入微信」按钮完成登录（最多等待 90 秒）..."
+      : "正在检测本地密钥缓存与运行状态...";
+    setActionNotice({ ok: true, text: pendingMsg });
+    setEnvLines([pendingMsg]);
     try {
-      const res = await api.extractSqlcipherKeys();
+      const res = await api.extractSqlcipherKeys(allowRestart);
+      if (!res.ok && res.needs_restart && !allowRestart) {
+        setConfirmRestartPrompt(res.message);
+        setActionNotice(null);
+        setEnvLines([res.message]);
+        return;
+      }
       setActionNotice({ ok: res.ok, text: res.message });
       await runCheck();
     } catch (e) {
@@ -262,13 +273,34 @@ export function DiagnosticView() {
                 {busyImport ? "校验中..." : "导入"}
               </button>
               <button
-                onClick={handleExtractKey}
+                onClick={() => handleExtractKey(false)}
                 disabled={busyExtract || busyImport}
                 className="btn-glass px-3 py-1.5 text-xs disabled:opacity-50"
               >
                 {busyExtract ? "提取中..." : "自动提取"}
               </button>
             </div>
+            {confirmRestartPrompt && (
+              <div className="rounded-xl border border-[#e4b863]/40 bg-[#e4b863]/10 p-3 flex flex-col gap-2 text-xs text-amber-100">
+                <div className="leading-relaxed select-text">{confirmRestartPrompt}</div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    onClick={() => setConfirmRestartPrompt(null)}
+                    disabled={busyExtract}
+                    className="btn-glass px-3 py-1 text-xs"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={() => handleExtractKey(true)}
+                    disabled={busyExtract}
+                    className="btn-glass border-[#e4b863]/60 text-[#e4b863] px-3 py-1 text-xs font-medium"
+                  >
+                    确认重启微信并捕获密钥
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="glass-panel p-5 flex flex-col gap-3">

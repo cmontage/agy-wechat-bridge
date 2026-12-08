@@ -1388,6 +1388,54 @@ impl WeChatDb {
         out
     }
 
+    pub fn lookup_message_by_svrid(
+        &self,
+        username: &str,
+        svrid: &str,
+        create_time: f64,
+    ) -> Option<WeChatMessage> {
+        if username.is_empty() || (svrid.trim().is_empty() && create_time <= 0.0) {
+            return None;
+        }
+        let target_tbl = Self::msg_table_for_username(username);
+        let svrid_trim = svrid.trim();
+        for shard in &self.msg_shards {
+            let Some(c) = self.open_conn(shard) else {
+                continue;
+            };
+            if !Self::list_msg_tables(&c).iter().any(|t| t == &target_tbl) {
+                continue;
+            }
+            if !svrid_trim.is_empty() {
+                let sql = format!(
+                    "SELECT * FROM {} WHERE CAST(server_id AS TEXT) = ?1 LIMIT 1",
+                    target_tbl
+                );
+                if let Ok(mut stmt) = c.prepare(&sql) {
+                    if let Ok(mut rows) = stmt.query_map([svrid_trim], |r| self.row_to_msg(username, r)) {
+                        if let Some(Ok(msg)) = rows.next() {
+                            return Some(msg);
+                        }
+                    }
+                }
+            }
+            if create_time > 0.0 {
+                let sql = format!(
+                    "SELECT * FROM {} WHERE ABS(create_time - ?1) <= 2.5 AND local_type IN (3, 47) ORDER BY ABS(create_time - ?1) ASC LIMIT 1",
+                    target_tbl
+                );
+                if let Ok(mut stmt) = c.prepare(&sql) {
+                    if let Ok(mut rows) = stmt.query_map([create_time], |r| self.row_to_msg(username, r)) {
+                        if let Some(Ok(msg)) = rows.next() {
+                            return Some(msg);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn init_watermarks(&self) -> HashMap<String, (f64, i64)> {
         let mut wm = HashMap::new();
         for shard in &self.msg_shards {

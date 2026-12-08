@@ -48,6 +48,10 @@ struct CliArgs {
     /// Debug WeChat SQLCipher memory scan with masked stats and exit
     #[arg(long)]
     debug_scan_keys: bool,
+
+    /// Locate WeChat ELF WCDB cipher hook offset and exit (Linux)
+    #[arg(long)]
+    debug_find_hook: bool,
 }
 
 fn get_wakeup_port_path() -> PathBuf {
@@ -175,6 +179,18 @@ fn main() {
         #[cfg(not(target_os = "linux"))]
         {
             eprintln!("--debug-scan-keys is currently implemented for Linux.");
+            std::process::exit(2);
+        }
+    }
+
+    if args.debug_find_hook {
+        #[cfg(target_os = "linux")]
+        {
+            std::process::exit(bridge::linux_backend::run_debug_find_hook_cli());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("--debug-find-hook is currently implemented for Linux.");
             std::process::exit(2);
         }
     }

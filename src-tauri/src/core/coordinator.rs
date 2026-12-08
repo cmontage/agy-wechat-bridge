@@ -1,3 +1,4 @@
+use crate::bridge::media_resolver::{self, VisionImageRef};
 use crate::bridge::meme_manager::MemeManager;
 use crate::bridge::parsers;
 use crate::bridge::sqlcipher::WeChatMessage;
@@ -11,14 +12,15 @@ use crate::core::rule_engine::RuleEngine;
 use crate::core::runtime_paths;
 use crate::core::session_manager::SessionManager;
 use crate::core::tag_manager::TagManager;
-use chrono::Local;
+use chrono::{Local, Timelike};
 use rand::seq::SliceRandom;
 use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
@@ -81,6 +83,9 @@ pub struct BridgeCoordinator {
     pub messages_buffer: Arc<Mutex<VecDeque<MessageLogItem>>>,
     msg_tx: Arc<Mutex<Option<Sender<WeChatMessage>>>>,
     repeat_tracker: Arc<Mutex<HashMap<String, RepeatState>>>,
+    recent_user_images: Arc<Mutex<HashMap<(String, String), RecentMediaEntry>>>,
+    group_chat_activity: Arc<Mutex<HashMap<String, GroupActivity>>>,
+    proactive_jitter: Arc<Mutex<HashMap<String, f64>>>,
     log_emitter: Arc<RwLock<Option<Arc<dyn Fn(String) + Send + Sync>>>>,
     status_emitter: Arc<RwLock<Option<Arc<dyn Fn(BridgeStatus) + Send + Sync>>>>,
     msg_emitter: Arc<RwLock<Option<Arc<dyn Fn(MessageLogItem) + Send + Sync>>>>,
@@ -93,6 +98,25 @@ struct RepeatState {
     last_ts: f64,
     last_busted_text: String,
     last_busted_ts: f64,
+}
+
+#[derive(Clone)]
+struct RecentMediaEntry {
+    local_id: i64,
+    svrid: String,
+    create_time: f64,
+    raw_content: String,
+    is_emoji: bool,
+    recorded_ts: f64,
+}
+
+#[derive(Clone)]
+struct GroupActivity {
+    chat_name: String,
+    last_msg_time: f64,
+    last_reply_time: f64,
+    unread_count: usize,
+    last_is_self: bool,
 }
 
 impl BridgeCoordinator {
@@ -134,6 +158,9 @@ impl BridgeCoordinator {
             messages_buffer: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
             msg_tx: Arc::new(Mutex::new(None)),
             repeat_tracker: Arc::new(Mutex::new(HashMap::new())),
+            recent_user_images: Arc::new(Mutex::new(HashMap::new())),
+            group_chat_activity: Arc::new(Mutex::new(HashMap::new())),
+            proactive_jitter: Arc::new(Mutex::new(HashMap::new())),
             log_emitter: Arc::new(RwLock::new(None)),
             status_emitter: Arc::new(RwLock::new(None)),
             msg_emitter: Arc::new(RwLock::new(None)),
@@ -257,6 +284,9 @@ impl BridgeCoordinator {
             }
         });
 
+        self.sync_group_activity_from_db();
+        self.spawn_proactive_chat_loop();
+
         let is_mock = *self.agy_driver.mock_mode.lock().unwrap();
         if !is_mock {
             let (cli_ok, cli_msg) = self.agy_driver.check_cli_available();
@@ -308,6 +338,11 @@ impl BridgeCoordinator {
         };
         if dry_run {
             self.log(&format!("🧪 [试运行模式] 拦截发送给 [{}]: {}", chat_name, disp_content));
+            if let Some(act) = self.group_chat_activity.lock().unwrap().get_mut(chat_id) {
+                act.last_reply_time = now_ts();
+                act.unread_count = 0;
+                act.last_is_self = true;
+            }
             self.emit_msg(MessageLogItem {
                 time: Local::now().format("%H:%M:%S").to_string(),
                 direction: "out".to_string(),
@@ -323,6 +358,11 @@ impl BridgeCoordinator {
         if ok {
             self.log(&format!("📤 成功回复 [{}]: {}", chat_name, disp_content));
             self.rule_engine.record_bot_send(chat_name, chat_id, text);
+            if let Some(act) = self.group_chat_activity.lock().unwrap().get_mut(chat_id) {
+                act.last_reply_time = now_ts();
+                act.unread_count = 0;
+                act.last_is_self = true;
+            }
             {
                 let mut st = self.stats.lock().unwrap();
                 st.replied_count += 1;
@@ -421,6 +461,14 @@ impl BridgeCoordinator {
             candidate_names.extend(self.config_mgr.get_string_list("group_chat", "aliases"));
         }
 
+        let is_direct_img = media_resolver::is_image_message(msg.local_type, &body_content);
+        let is_direct_emoji = media_resolver::is_emoji_message(msg.local_type, &body_content);
+        let media_summary = if quote_info.is_none() && chat_record.is_none() {
+            media_resolver::summarize_media_message(msg.local_type, &body_content)
+        } else {
+            None
+        };
+
         let mut is_quoted_me = false;
         let clean_content = if let Some(ref qi) = quote_info {
             is_quoted_me = (!my_wxid.is_empty() && qi.ref_chatusr == my_wxid)
@@ -436,6 +484,8 @@ impl BridgeCoordinator {
             let ref_desc = match qi.ref_type.as_str() {
                 "47" => "[动画表情]".to_string(),
                 "3" => "[图片]".to_string(),
+                "34" => "[语音]".to_string(),
+                "43" => "[视频]".to_string(),
                 _ => parsers::clean_message_text(&qi.ref_content),
             };
             if ref_desc.is_empty() {
@@ -449,6 +499,8 @@ impl BridgeCoordinator {
             format!("【聊天记录：{}】\n{}", cr.title, cr.content)
                 .trim()
                 .to_string()
+        } else if let Some(ref summary) = media_summary {
+            summary.clone()
         } else {
             parsers::clean_message_text(&body_content)
         };
@@ -459,6 +511,26 @@ impl BridgeCoordinator {
 
         let is_self_from_me = is_self_sent
             || (!my_wxid.is_empty() && sender_id == my_wxid);
+        if is_group {
+            let now = now_ts();
+            let mut gmap = self.group_chat_activity.lock().unwrap();
+            let act = gmap.entry(username.clone()).or_insert_with(|| GroupActivity {
+                chat_name: chat_name.clone(),
+                last_msg_time: now,
+                last_reply_time: now,
+                unread_count: 0,
+                last_is_self: false,
+            });
+            act.chat_name = chat_name.clone();
+            act.last_msg_time = now;
+            act.last_is_self = is_self_from_me;
+            if is_self_from_me {
+                act.unread_count = 0;
+                act.last_reply_time = now;
+            } else {
+                act.unread_count += 1;
+            }
+        }
         if is_self_from_me && username != "filehelper" {
             return;
         }
@@ -492,6 +564,38 @@ impl BridgeCoordinator {
             );
         }
 
+        // Cache lightweight metadata for inbound image/emoji for 60s follow-up on-demand vision
+        if (is_direct_img || is_direct_emoji)
+            && !is_self_from_me
+            && !sender_id.is_empty()
+            && !self
+                .rule_engine
+                .is_blocked(&chat_name, &sender_name, &username, &sender_id)
+        {
+            let now = now_ts();
+            let mut cache = self.recent_user_images.lock().unwrap();
+            cache.insert(
+                (username.clone(), sender_id.clone()),
+                RecentMediaEntry {
+                    local_id: msg.local_id,
+                    svrid: msg.server_id.clone(),
+                    create_time: msg.create_time,
+                    raw_content: body_content.clone(),
+                    is_emoji: is_direct_emoji,
+                    recorded_ts: now,
+                },
+            );
+            if cache.len() > 100 {
+                cache.retain(|_, v| now - v.recorded_ts <= 300.0);
+            }
+        }
+
+        // Ignore passive non-text XML/voice/video messages after logging/diary archiving
+        let is_non_vision_media = media_summary.is_some() && !is_direct_img && !is_direct_emoji;
+        if is_non_vision_media {
+            return;
+        }
+
         let is_master = self
             .rule_engine
             .is_master(&sender_id, &sender_name, &global_sender_name);
@@ -502,8 +606,18 @@ impl BridgeCoordinator {
             if let Some(cap) = tag_cmd_re.captures(&clean_content) {
                 let tag_name = cap[1].trim();
                 if let Some(ref qi) = quote_info {
-                    if qi.ref_type == "47" {
-                        if let Some(img_p) = parsers::extract_quoted_emoji(&qi.ref_content) {
+                    let is_emoji_ref = qi.ref_type == "47" || qi.ref_content.contains("<emoji");
+                    let is_img_ref = qi.ref_type == "3" || qi.ref_content.contains("<img");
+                    if is_emoji_ref || is_img_ref {
+                        let ref_ct = qi.ref_createtime.trim().parse::<f64>().unwrap_or(0.0);
+                        if let Some(img_p) = self.wechat_worker.resolve_message_image(
+                            &username,
+                            None,
+                            &qi.ref_svrid,
+                            ref_ct,
+                            &qi.ref_content,
+                            is_emoji_ref,
+                        ) {
                             self.tag_mgr.add_tag(
                                 tag_name,
                                 "image",
@@ -515,10 +629,11 @@ impl BridgeCoordinator {
                                 "",
                                 "",
                             );
+                            let kind_lbl = if is_emoji_ref { "表情包" } else { "图片" };
                             self.dispatch_reply(
                                 &username,
                                 &chat_name,
-                                &format!("记住了，以后发【{}】就回这个表情包。", tag_name),
+                                &format!("记住了，以后发【{}】就回这个{}。", tag_name, kind_lbl),
                                 &[],
                             );
                             return;
@@ -657,15 +772,62 @@ impl BridgeCoordinator {
 
         let conv_id = self.session_mgr.get_conversation_id(&username);
         let is_first_turn = conv_id.is_none();
-        let ctx_lines = if is_group {
-            let lim = self
-                .config_mgr
-                .get_i64("group_chat", "context_history_count", 6)
-                .clamp(1, 30) as usize;
-            Some(self.wechat_worker.get_group_recent_context(&username, lim, true))
+        let ctx_limit = self
+            .config_mgr
+            .get_i64("group_chat", "context_history_count", 6)
+            .clamp(1, 30) as usize;
+        let (ctx_lines, ctx_media_msgs) = if is_group {
+            let (lines, media) = self
+                .wechat_worker
+                .get_recent_context_with_media(&username, ctx_limit, true);
+            (Some(lines), media)
         } else {
-            None
+            let (_lines, media) = self
+                .wechat_worker
+                .get_recent_context_with_media(&username, 4, true);
+            (None, media)
         };
+
+        let vision_images = self.collect_vision_images_for_turn(
+            &username,
+            &sender_id,
+            &msg,
+            &body_content,
+            is_direct_img,
+            is_direct_emoji,
+            quote_info.as_ref(),
+            &ctx_media_msgs,
+        );
+        if !vision_images.is_empty() {
+            let names: Vec<String> = vision_images
+                .iter()
+                .map(|v| {
+                    Path::new(&v.path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&v.path)
+                        .to_string()
+                })
+                .collect();
+            self.log(&format!(
+                "👁️ [按需识图] 已提取 {} 张关联图片供 AI 查看: {}",
+                vision_images.len(),
+                names.join(", ")
+            ));
+        } else if is_direct_img
+            || is_direct_emoji
+            || quote_info
+                .as_ref()
+                .map(|q| {
+                    q.ref_type == "3"
+                        || q.ref_type == "47"
+                        || q.ref_content.contains("<img")
+                        || q.ref_content.contains("<emoji")
+                })
+                .unwrap_or(false)
+        {
+            self.log("⚠️ [按需识图] 未能在本地缓存/网络中提取到图片文件，按文本摘要继续回复");
+        }
 
         let prompt = self.prompt_assembler.assemble(
             &clean_content,
@@ -677,21 +839,226 @@ impl BridgeCoordinator {
             is_quoted_me || decision.reason.contains("被@"),
             ctx_lines.as_deref(),
             None,
-            None,
+            &vision_images,
             is_first_turn,
             Some(&username),
         );
 
+        self.execute_ai_and_dispatch(
+            &username,
+            &chat_name,
+            is_group,
+            &sender_id,
+            &sender_name,
+            conv_id.as_deref(),
+            &prompt,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_vision_images_for_turn(
+        &self,
+        chat_id: &str,
+        sender_id: &str,
+        cur_msg: &WeChatMessage,
+        cur_body: &str,
+        is_direct_img: bool,
+        is_direct_emoji: bool,
+        quote_info: Option<&parsers::QuoteInfo>,
+        ctx_media_msgs: &[WeChatMessage],
+    ) -> Vec<VisionImageRef> {
+        if !self.config_mgr.get_bool("vision", "enabled", true) {
+            return Vec::new();
+        }
+        const MAX_IMAGES: usize = 3;
+        let mut results: Vec<VisionImageRef> = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut seen_lids: HashSet<i64> = HashSet::new();
+
+        fn push_if_resolved(
+            results: &mut Vec<VisionImageRef>,
+            seen_paths: &mut HashSet<String>,
+            seen_lids: &mut HashSet<i64>,
+            path_opt: Option<std::path::PathBuf>,
+            lid: Option<i64>,
+            label: String,
+        ) {
+            if results.len() >= MAX_IMAGES {
+                return;
+            }
+            if let Some(p) = path_opt {
+                let ps = p.to_string_lossy().to_string();
+                if seen_paths.insert(ps.clone()) {
+                    if let Some(id) = lid.filter(|&v| v > 0) {
+                        seen_lids.insert(id);
+                    }
+                    results.push(VisionImageRef { path: ps, label });
+                }
+            }
+        }
+
+        // 1. Direct inbound image or sticker
+        if is_direct_img || is_direct_emoji {
+            let p = self.wechat_worker.resolve_message_image(
+                chat_id,
+                Some(cur_msg.local_id),
+                &cur_msg.server_id,
+                cur_msg.create_time,
+                cur_body,
+                is_direct_emoji,
+            );
+            let lbl = if is_direct_emoji {
+                "当前消息表情包"
+            } else {
+                "当前消息图片"
+            };
+            push_if_resolved(
+                &mut results,
+                &mut seen_paths,
+                &mut seen_lids,
+                p,
+                Some(cur_msg.local_id),
+                lbl.to_string(),
+            );
+        }
+
+        // 2. Quoted image or sticker
+        if let Some(qi) = quote_info {
+            let is_q_emoji = qi.ref_type == "47" || qi.ref_content.contains("<emoji");
+            let is_q_img = qi.ref_type == "3" || qi.ref_content.contains("<img");
+            if (is_q_img || is_q_emoji) && results.len() < MAX_IMAGES {
+                let ref_ct = qi.ref_createtime.trim().parse::<f64>().unwrap_or(0.0);
+                let p = self.wechat_worker.resolve_message_image(
+                    chat_id,
+                    None,
+                    &qi.ref_svrid,
+                    ref_ct,
+                    &qi.ref_content,
+                    is_q_emoji,
+                );
+                let lbl = if is_q_emoji {
+                    "被引用表情包"
+                } else {
+                    "被引用图片"
+                };
+                push_if_resolved(
+                    &mut results,
+                    &mut seen_paths,
+                    &mut seen_lids,
+                    p,
+                    None,
+                    lbl.to_string(),
+                );
+            }
+        }
+
+        // 3. Recent image from same sender within follow-up window (e.g. photo followed by text question)
+        if results.len() < MAX_IMAGES && !sender_id.is_empty() && quote_info.is_none() {
+            let win_sec = self
+                .config_mgr
+                .get_f64("vision", "followup_window_seconds", 60.0)
+                .max(10.0);
+            let cached_opt = {
+                let mut map = self.recent_user_images.lock().unwrap();
+                map.remove(&(chat_id.to_string(), sender_id.to_string()))
+            };
+            if let Some(cached) = cached_opt {
+                if (now_ts() - cached.recorded_ts) <= win_sec
+                    && !(cached.local_id > 0 && seen_lids.contains(&cached.local_id))
+                {
+                    let p = self.wechat_worker.resolve_message_image(
+                        chat_id,
+                        Some(cached.local_id),
+                        &cached.svrid,
+                        cached.create_time,
+                        &cached.raw_content,
+                        cached.is_emoji,
+                    );
+                    let lbl = if cached.is_emoji {
+                        "对方刚发的表情包"
+                    } else {
+                        "对方刚发的图片"
+                    };
+                    push_if_resolved(
+                        &mut results,
+                        &mut seen_paths,
+                        &mut seen_lids,
+                        p,
+                        Some(cached.local_id),
+                        lbl.to_string(),
+                    );
+                }
+            }
+        }
+
+        // 4. Recent context images/emojis in group or private window (newest first)
+        for m in ctx_media_msgs.iter().rev() {
+            if results.len() >= MAX_IMAGES {
+                break;
+            }
+            if m.local_id > 0 && seen_lids.contains(&m.local_id) {
+                continue;
+            }
+            if m.local_id == cur_msg.local_id && cur_msg.local_id > 0 {
+                continue;
+            }
+            let (sid_opt, body) = if chat_id.ends_with("@chatroom") {
+                parsers::extract_group_sender_and_content(&m.raw_content)
+            } else {
+                (None, m.raw_content.clone())
+            };
+            let is_emo = media_resolver::is_emoji_message(m.local_type, &body);
+            let sender_disp = if let Some(ref sid) = sid_opt {
+                self.wechat_worker.get_display_name(sid, Some(chat_id))
+            } else if !m.sender_username.is_empty() {
+                self.wechat_worker
+                    .get_display_name(&m.sender_username, Some(chat_id))
+            } else {
+                "群友".to_string()
+            };
+            let p = self.wechat_worker.resolve_message_image(
+                chat_id,
+                Some(m.local_id),
+                &m.server_id,
+                m.create_time,
+                &body,
+                is_emo,
+            );
+            let kind = if is_emo { "表情包" } else { "图片" };
+            push_if_resolved(
+                &mut results,
+                &mut seen_paths,
+                &mut seen_lids,
+                p,
+                Some(m.local_id),
+                format!("上下文{} ({})", kind, sender_disp),
+            );
+        }
+
+        results
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_ai_and_dispatch(
+        &self,
+        chat_id: &str,
+        chat_name: &str,
+        is_group: bool,
+        sender_id: &str,
+        sender_name: &str,
+        conv_id: Option<&str>,
+        prompt: &str,
+    ) {
         let model = self.config_mgr.get_str("agy", "model", "");
         let effort = self.config_mgr.get_str("agy", "effort", "");
         let mode = self.config_mgr.get_str("agy", "mode", "");
         let skip_perm = self.config_mgr.get_bool("agy", "skip_permissions", true);
         let extra = self.config_mgr.get_str("agy", "extra_args", "");
 
-        self.log(&format!("🤖 正在调用 Antigravity AI 生成回复 [{}]...", username));
+        self.log(&format!("🤖 正在调用 Antigravity AI 生成回复 [{}]...", chat_id));
         let res = self.agy_driver.execute_prompt(
-            &prompt,
-            conv_id.as_deref(),
+            prompt,
+            conv_id,
             if model.is_empty() { None } else { Some(&model) },
             if effort.is_empty() { None } else { Some(&effort) },
             if mode.is_empty() { None } else { Some(&mode) },
@@ -707,23 +1074,206 @@ impl BridgeCoordinator {
         let new_cid = if !res.conversation_id.is_empty() {
             Some(res.conversation_id.as_str())
         } else {
-            conv_id.as_deref()
+            conv_id
         };
         self.session_mgr.record_activity(
-            &username,
-            &chat_name,
+            chat_id,
+            chat_name,
             if is_group { "group" } else { "private" },
             new_cid,
         );
-        self.session_mgr.increment_conv_turns(&username);
+        self.session_mgr.increment_conv_turns(chat_id);
 
         let no_tags = self
             .cognitive
-            .parse_and_process_tags(&res.reply, &username, &sender_id, &sender_name);
+            .parse_and_process_tags(&res.reply, chat_id, sender_id, sender_name);
         let (clean_text, images) = self.meme_mgr.process_reply_text(&no_tags);
         if clean_text.is_empty() && images.is_empty() {
             return;
         }
-        self.dispatch_reply(&username, &chat_name, &clean_text, &images);
+        self.dispatch_reply(chat_id, chat_name, &clean_text, &images);
+    }
+
+    fn sync_group_activity_from_db(&self) {
+        let avail_groups = self.wechat_worker.get_available_groups();
+        if avail_groups.is_empty() {
+            return;
+        }
+        let now = now_ts();
+        let mut gmap = self.group_chat_activity.lock().unwrap();
+        for g in avail_groups {
+            if self.rule_engine.is_blocked(&g.name, "", &g.id, "") {
+                continue;
+            }
+            let recent = self.wechat_worker.get_recent_messages(&g.id, 1);
+            let last_msg_time = recent.last().map(|m| m.create_time).unwrap_or(0.0);
+            let act = gmap.entry(g.id.clone()).or_insert_with(|| GroupActivity {
+                chat_name: g.name.clone(),
+                last_msg_time,
+                last_reply_time: now,
+                unread_count: 0,
+                last_is_self: false,
+            });
+            act.chat_name = g.name.clone();
+            if last_msg_time > act.last_msg_time {
+                act.last_msg_time = last_msg_time;
+            }
+        }
+    }
+
+    fn spawn_proactive_chat_loop(&self) {
+        let coord = self.clone();
+        thread::spawn(move || {
+            let mut last_sync = 0.0f64;
+            while coord.is_running.load(Ordering::Relaxed) {
+                for _ in 0..15 {
+                    if !coord.is_running.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+
+                let now = now_ts();
+                let hour = Local::now().hour();
+                let is_night = (1..7).contains(&hour);
+                let sync_interval = if is_night { 1800.0 } else { 300.0 };
+                if now - last_sync >= sync_interval {
+                    last_sync = now;
+                    coord.sync_group_activity_from_db();
+                }
+
+                let proactive_cfg = coord.config_mgr.get_value("group_chat", "proactive_chat");
+                let enabled = proactive_cfg
+                    .as_ref()
+                    .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+                    .unwrap_or(false);
+                if !enabled || is_night {
+                    continue;
+                }
+
+                let interval_min = proactive_cfg
+                    .as_ref()
+                    .and_then(|v| v.get("interval_minutes").and_then(|n| n.as_f64()))
+                    .unwrap_or(30.0)
+                    .max(1.0);
+                let base_interval = interval_min * 60.0;
+                let active_groups = coord.config_mgr.get_string_list("group_chat", "active_groups");
+
+                let snapshot: Vec<(String, GroupActivity)> = {
+                    let gmap = coord.group_chat_activity.lock().unwrap();
+                    gmap.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                };
+
+                let mut triggered: Option<(String, String)> = None;
+                for (chat_id, act) in snapshot {
+                    if coord.rule_engine.is_blocked(&act.chat_name, "", &chat_id, "") {
+                        coord.group_chat_activity.lock().unwrap().remove(&chat_id);
+                        continue;
+                    }
+                    if !active_groups.is_empty()
+                        && !active_groups
+                            .iter()
+                            .any(|g| g.trim() == act.chat_name || g.trim() == chat_id)
+                    {
+                        continue;
+                    }
+                    let jitter = {
+                        let mut jmap = coord.proactive_jitter.lock().unwrap();
+                        *jmap
+                            .entry(chat_id.clone())
+                            .or_insert_with(|| rand::thread_rng().gen_range(0.85..=1.25))
+                    };
+                    let effective_interval = (base_interval * jitter).max(60.0);
+                    let has_recent = if act.last_msg_time > 0.0 {
+                        (now - act.last_msg_time) <= 86400.0
+                    } else {
+                        false
+                    };
+                    let time_ready = (now - act.last_reply_time) >= effective_interval;
+                    let not_monologue = !act.last_is_self || act.unread_count >= 1;
+                    if has_recent && time_ready && not_monologue {
+                        {
+                            let mut jmap = coord.proactive_jitter.lock().unwrap();
+                            jmap.insert(
+                                chat_id.clone(),
+                                rand::thread_rng().gen_range(0.85..=1.25),
+                            );
+                        }
+                        if let Some(entry) = coord.group_chat_activity.lock().unwrap().get_mut(&chat_id) {
+                            entry.last_reply_time = now;
+                            entry.unread_count = 0;
+                            entry.last_is_self = true;
+                        }
+                        triggered = Some((chat_id, act.chat_name));
+                        break;
+                    }
+                }
+
+                if let Some((chat_id, chat_name)) = triggered {
+                    coord.log(&format!("💬 [主动搭话] 触发群聊闲时插话 [{}]", chat_name));
+                    let ctx_limit = coord
+                        .config_mgr
+                        .get_i64("group_chat", "context_history_count", 6)
+                        .clamp(1, 30) as usize;
+                    let (ctx_lines, ctx_media_msgs) =
+                        coord
+                            .wechat_worker
+                            .get_recent_context_with_media(&chat_id, ctx_limit, false);
+                    let dummy_msg = WeChatMessage {
+                        username: chat_id.clone(),
+                        sender_username: String::new(),
+                        local_id: 0,
+                        local_type: 1,
+                        content: String::new(),
+                        raw_content: String::new(),
+                        create_time: now,
+                        sort_seq: 0,
+                        server_id: String::new(),
+                        status: 0,
+                        origin_source: 0,
+                    };
+                    let vision_images = coord.collect_vision_images_for_turn(
+                        &chat_id,
+                        "",
+                        &dummy_msg,
+                        "",
+                        false,
+                        false,
+                        None,
+                        &ctx_media_msgs,
+                    );
+                    if !vision_images.is_empty() {
+                        coord.log(&format!(
+                            "👁️ [主动搭话·按需识图] 已提取 {} 张上下文图片供 AI 参考",
+                            vision_images.len()
+                        ));
+                    }
+                    let conv_id = coord.session_mgr.get_conversation_id(&chat_id);
+                    let prompt = coord.prompt_assembler.assemble(
+                        "（群聊闲时主动搭话：请结合上方近期群聊记录和附图自然插一句有趣的话，1-2短句即可，不要显得突兀）",
+                        "群聊氛围",
+                        "",
+                        &chat_name,
+                        true,
+                        false,
+                        false,
+                        Some(&ctx_lines),
+                        None,
+                        &vision_images,
+                        conv_id.is_none(),
+                        Some(&chat_id),
+                    );
+                    coord.execute_ai_and_dispatch(
+                        &chat_id,
+                        &chat_name,
+                        true,
+                        "",
+                        "群聊",
+                        conv_id.as_deref(),
+                        &prompt,
+                    );
+                }
+            }
+        });
     }
 }

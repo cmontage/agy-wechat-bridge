@@ -5,6 +5,12 @@ export interface ActionResult {
   message: string;
 }
 
+export interface ExtractKeyResult {
+  ok: boolean;
+  needs_restart: boolean;
+  message: string;
+}
+
 export interface PlatformInfo {
   os_name: string;
   arch: string;
@@ -157,7 +163,8 @@ export const api = {
   testAgyCli: (prompt: string) => invoke<AgyResponse>("test_agy_cli", { prompt }),
   importSqlcipherKeys: (rawText: string) =>
     invoke<ActionResult>("import_sqlcipher_keys", { rawText }),
-  extractSqlcipherKeys: () => invoke<ActionResult>("extract_sqlcipher_keys"),
+  extractSqlcipherKeys: (allowRestartWechat = false) =>
+    invoke<ExtractKeyResult>("extract_sqlcipher_keys", { allowRestartWechat }),
 };
 
 export async function copyTextSafe(text: string): Promise<boolean> {

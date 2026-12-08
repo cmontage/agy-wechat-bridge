@@ -1,6 +1,8 @@
 pub mod db_locator;
 #[cfg(target_os = "linux")]
 pub mod linux_backend;
+pub mod linux_ptrace;
+pub mod media_resolver;
 pub mod meme_manager;
 pub mod parsers;
 pub mod sqlcipher;

@@ -58,9 +58,14 @@ pub fn get_messages_history(state: tauri::State<'_, AppState>) -> Vec<MessageLog
 }
 
 #[tauri::command]
-pub fn start_bridge(state: tauri::State<'_, AppState>) -> ActionResult {
-    let (ok, message) = state.coordinator.start_bridge();
-    ActionResult { ok, message }
+pub async fn start_bridge(state: tauri::State<'_, AppState>) -> Result<ActionResult, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        let (ok, message) = coord.start_bridge();
+        ActionResult { ok, message }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -348,9 +353,17 @@ pub async fn test_agy_cli(
 }
 
 #[tauri::command]
-pub fn import_sqlcipher_keys(state: tauri::State<'_, AppState>, raw_text: String) -> ActionResult {
-    let (ok, message) = state.coordinator.wechat_worker.import_sqlcipher_keys(&raw_text);
-    ActionResult { ok, message }
+pub async fn import_sqlcipher_keys(
+    state: tauri::State<'_, AppState>,
+    raw_text: String,
+) -> Result<ActionResult, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        let (ok, message) = coord.wechat_worker.import_sqlcipher_keys(&raw_text);
+        ActionResult { ok, message }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

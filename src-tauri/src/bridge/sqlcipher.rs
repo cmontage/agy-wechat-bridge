@@ -348,13 +348,27 @@ fn is_valid_sqlite_page1_header(plain1: &[u8]) -> bool {
         && plain1[23] == 32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateKind {
+    PragmaLiteral,
+    SaltHexConcat,
+    BinaryStruct,
+    WcdbMarker,
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyCandidate {
+    pub target_rel: Option<String>,
+    pub bytes: Vec<u8>,
+    pub kind: CandidateKind,
+}
+
 /// Extract potential SQLCipher 4 key candidates from a process memory buffer.
-/// Returns pairs of `(optional_target_rel_db, raw_key_bytes)`.
 pub fn extract_candidates_from_memory_slice(
     buf: &[u8],
     db_salts: &[(String, [u8; 16], String)],
-) -> Vec<(Option<String>, Vec<u8>)> {
-    let mut out: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+) -> Vec<KeyCandidate> {
+    let mut out: Vec<KeyCandidate> = Vec::new();
     let mut seen_general: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_targeted: HashSet<(String, Vec<u8>)> = HashSet::new();
 
@@ -364,7 +378,11 @@ pub fn extract_candidates_from_memory_slice(
     for cap in hex_re.captures_iter(&text_lossy) {
         if let Ok(raw) = hex::decode(&cap[1]) {
             if (raw.len() == 32 || raw.len() == 48) && seen_general.insert(raw.clone()) {
-                out.push((None, raw));
+                out.push(KeyCandidate {
+                    target_rel: None,
+                    bytes: raw,
+                    kind: CandidateKind::PragmaLiteral,
+                });
             }
         }
     }
@@ -384,7 +402,11 @@ pub fn extract_candidates_from_memory_slice(
                         if let Ok(mut raw) = hex::decode(key_ascii) {
                             raw.extend_from_slice(salt_bytes);
                             if seen_targeted.insert((rel.clone(), raw.clone())) {
-                                out.push((Some(rel.clone()), raw));
+                                out.push(KeyCandidate {
+                                    target_rel: Some(rel.clone()),
+                                    bytes: raw,
+                                    kind: CandidateKind::SaltHexConcat,
+                                });
                             }
                         }
                     }
@@ -407,7 +429,11 @@ pub fn extract_candidates_from_memory_slice(
                 while off + 32 <= w.len() {
                     let cand = w[off..off + 32].to_vec();
                     if cand != [0u8; 32] && seen_targeted.insert((rel.clone(), cand.clone())) {
-                        out.push((Some(rel.clone()), cand));
+                        out.push(KeyCandidate {
+                            target_rel: Some(rel.clone()),
+                            bytes: cand,
+                            kind: CandidateKind::BinaryStruct,
+                        });
                     }
                     off += 8;
                 }
@@ -430,7 +456,11 @@ pub fn extract_candidates_from_memory_slice(
         while off + 32 <= w.len() {
             let cand = w[off..off + 32].to_vec();
             if cand != [0u8; 32] && seen_general.insert(cand.clone()) {
-                out.push((None, cand));
+                out.push(KeyCandidate {
+                    target_rel: None,
+                    bytes: cand,
+                    kind: CandidateKind::WcdbMarker,
+                });
             }
             off += 8;
         }
@@ -1394,8 +1424,15 @@ mod tests {
         let cands = extract_candidates_from_memory_slice(&mem, &salts);
         let mut expected48 = key32.clone();
         expected48.extend_from_slice(&salt);
-        assert!(cands.iter().any(|(_, c)| c == &expected48));
-        assert!(cands.iter().any(|(tgt, c)| tgt.as_deref() == Some("contact/contact.db") && c == &key32));
+        assert!(cands
+            .iter()
+            .any(|c| c.kind == CandidateKind::PragmaLiteral && c.bytes == expected48));
+        assert!(cands
+            .iter()
+            .any(|c| c.kind == CandidateKind::SaltHexConcat && c.target_rel.as_deref() == Some("contact/contact.db") && c.bytes == expected48));
+        assert!(cands
+            .iter()
+            .any(|c| c.kind == CandidateKind::BinaryStruct && c.target_rel.as_deref() == Some("contact/contact.db") && c.bytes == key32));
     }
 
     #[test]

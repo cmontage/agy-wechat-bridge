@@ -4,7 +4,7 @@ use crate::bridge::db_locator::{
 };
 use crate::bridge::sqlcipher::{
     collect_db_files, derive_sqlcipher4_key, extract_candidates_from_memory_slice, find_account_dirs,
-    read_db_salt, verify_key_on_db, WeChatKeyStore,
+    read_db_salt, verify_key_on_db, CandidateKind, WeChatKeyStore,
 };
 use crate::core::platform_detect::{detect_platform, which_exists};
 use crate::core::runtime_paths;
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static INHIBIT_CHILD: once_cell::sync::Lazy<Arc<Mutex<Option<Child>>>> =
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(None)));
@@ -139,7 +139,21 @@ pub fn find_linux_wechat_pids() -> Vec<u32> {
     pids
 }
 
-fn prioritize_wechat_pids(pids: Vec<u32>) -> Vec<u32> {
+struct ScanStats {
+    regions_total: usize,
+    regions_scanned: usize,
+    bytes_scanned: u64,
+    pragma_cands: usize,
+    salt_hex_cands: usize,
+    binary_cands: usize,
+    wcdb_cands: usize,
+    passphrase_checks: usize,
+    elapsed_ms: u128,
+    timed_out: bool,
+    mem_error: Option<String>,
+}
+
+fn split_wechat_pids_by_db_handle(pids: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
     let mut with_db = Vec::new();
     let mut others = Vec::new();
     for pid in pids {
@@ -160,27 +174,57 @@ fn prioritize_wechat_pids(pids: Vec<u32>) -> Vec<u32> {
             others.push(pid);
         }
     }
-    with_db.extend(others);
-    with_db
+    (with_db, others)
 }
 
-pub fn scan_process_memory_for_keys(
+fn select_target_wechat_pids() -> Vec<u32> {
+    let (with_db, others) = split_wechat_pids_by_db_handle(find_linux_wechat_pids());
+    if !with_db.is_empty() {
+        with_db
+    } else {
+        others
+    }
+}
+
+fn scan_process_memory_with_stats(
     pid: u32,
     db_files: &BTreeMap<String, PathBuf>,
-) -> (BTreeMap<String, String>, Option<String>) {
+    budget_secs: u64,
+) -> (BTreeMap<String, String>, ScanStats) {
+    let t0 = Instant::now();
     let mut found = BTreeMap::new();
+    let mut stats = ScanStats {
+        regions_total: 0,
+        regions_scanned: 0,
+        bytes_scanned: 0,
+        pragma_cands: 0,
+        salt_hex_cands: 0,
+        binary_cands: 0,
+        wcdb_cands: 0,
+        passphrase_checks: 0,
+        elapsed_ms: 0,
+        timed_out: false,
+        mem_error: None,
+    };
+
     if db_files.is_empty() {
-        return (found, Some("未发现本地微信数据库文件".to_string()));
+        stats.mem_error = Some("未发现本地微信数据库文件".to_string());
+        stats.elapsed_ms = t0.elapsed().as_millis();
+        return (found, stats);
     }
+
     let maps_txt = match fs::read_to_string(format!("/proc/{}/maps", pid)) {
         Ok(s) => s,
         Err(e) => {
-            return (
-                found,
-                Some(format!("无法读取 /proc/{}/maps ({})，请点击提权提取或手动导入密钥", pid, e)),
-            )
+            stats.mem_error = Some(format!(
+                "无法读取 /proc/{}/maps ({})，请点击提权提取或手动导入密钥",
+                pid, e
+            ));
+            stats.elapsed_ms = t0.elapsed().as_millis();
+            return (found, stats);
         }
     };
+
     let mut regions: Vec<(u64, u64)> = Vec::new();
     for line in maps_txt.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -196,14 +240,17 @@ pub fn scan_process_memory_for_keys(
             }
         }
     }
+    stats.regions_total = regions.len();
 
     let mut mem_f = match fs::File::open(format!("/proc/{}/mem", pid)) {
         Ok(f) => f,
         Err(_) => {
-            return (
-                found,
-                Some("权限不足（yama ptrace_scope=1），请点击「自动提取密钥」(pkexec) 或手动导入密钥".to_string()),
-            )
+            stats.mem_error = Some(
+                "权限不足（yama ptrace_scope=1），请点击「自动提取密钥」(pkexec) 或手动导入密钥"
+                    .to_string(),
+            );
+            stats.elapsed_ms = t0.elapsed().as_millis();
+            return (found, stats);
         }
     };
 
@@ -214,8 +261,14 @@ pub fn scan_process_memory_for_keys(
         }
     }
 
+    const MAX_PASSPHRASE_CHECKS: usize = 16;
+
     for (start, sz) in regions {
         if found.len() >= db_files.len() {
+            break;
+        }
+        if t0.elapsed().as_secs() >= budget_secs {
+            stats.timed_out = true;
             break;
         }
         if mem_f.seek(SeekFrom::Start(start)).is_err() {
@@ -225,20 +278,26 @@ pub fn scan_process_memory_for_keys(
         if mem_f.read_exact(&mut buf).is_err() {
             continue;
         }
+        stats.regions_scanned += 1;
+        stats.bytes_scanned += sz;
+
         let candidates = extract_candidates_from_memory_slice(&buf, &db_salts);
-        for (target_rel, cand) in candidates {
-            if let Some(rel) = target_rel {
-                if found.contains_key(&rel) {
+        for cand in candidates {
+            match cand.kind {
+                CandidateKind::PragmaLiteral => stats.pragma_cands += 1,
+                CandidateKind::SaltHexConcat => stats.salt_hex_cands += 1,
+                CandidateKind::BinaryStruct => stats.binary_cands += 1,
+                CandidateKind::WcdbMarker => stats.wcdb_cands += 1,
+            }
+
+            if let Some(ref rel) = cand.target_rel {
+                if found.contains_key(rel) {
                     continue;
                 }
-                if let Some(full) = db_files.get(&rel) {
-                    if verify_key_on_db(full, &cand, false) {
-                        found.insert(rel, hex::encode(&cand));
-                    } else if cand.len() == 32 && verify_key_on_db(full, &cand, true) {
-                        if let Some(salt) = read_db_salt(full) {
-                            let derived = derive_sqlcipher4_key(&cand, &salt);
-                            found.insert(rel, hex::encode(derived));
-                        }
+                if let Some(full) = db_files.get(rel) {
+                    // Targeted candidates only ever use fast raw-AES + 2-iter HMAC verification
+                    if verify_key_on_db(full, &cand.bytes, false) {
+                        found.insert(rel.clone(), hex::encode(&cand.bytes));
                     }
                 }
             } else {
@@ -246,12 +305,30 @@ pub fn scan_process_memory_for_keys(
                     if found.contains_key(rel) {
                         continue;
                     }
-                    if verify_key_on_db(full, &cand, false) {
-                        found.insert(rel.clone(), hex::encode(&cand));
-                    } else if cand.len() == 32 && verify_key_on_db(full, &cand, true) {
-                        if let Some(salt) = read_db_salt(full) {
-                            let derived = derive_sqlcipher4_key(&cand, &salt);
-                            found.insert(rel.clone(), hex::encode(derived));
+                    if verify_key_on_db(full, &cand.bytes, false) {
+                        found.insert(rel.clone(), hex::encode(&cand.bytes));
+                    }
+                }
+                // Only PragmaLiteral x'<64hex>' is ever tested as a passphrase (256k PBKDF2 iter), strictly capped
+                if cand.kind == CandidateKind::PragmaLiteral
+                    && cand.bytes.len() == 32
+                    && stats.passphrase_checks < MAX_PASSPHRASE_CHECKS
+                {
+                    if let Some((probe_rel, probe_full)) = db_files.iter().find(|(r, _)| !found.contains_key(*r)) {
+                        stats.passphrase_checks += 1;
+                        if verify_key_on_db(probe_full, &cand.bytes, true) {
+                            if let Some(salt) = read_db_salt(probe_full) {
+                                let derived = derive_sqlcipher4_key(&cand.bytes, &salt);
+                                found.insert(probe_rel.clone(), hex::encode(derived));
+                            }
+                            for (rel, full) in db_files {
+                                if !found.contains_key(rel) && verify_key_on_db(full, &cand.bytes, true) {
+                                    if let Some(salt) = read_db_salt(full) {
+                                        let derived = derive_sqlcipher4_key(&cand.bytes, &salt);
+                                        found.insert(rel.clone(), hex::encode(derived));
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -259,14 +336,132 @@ pub fn scan_process_memory_for_keys(
         }
     }
 
-    if found.is_empty() {
-        (
-            found,
-            Some("未在运行内存中匹配到可解密数据库的密钥，建议使用外部工具提取后在此手动导入。".to_string()),
-        )
-    } else {
-        (found, None)
+    stats.elapsed_ms = t0.elapsed().as_millis();
+    if found.is_empty() && stats.mem_error.is_none() {
+        stats.mem_error = Some(if stats.timed_out {
+            format!(
+                "内存扫描超时（{}s，已扫 {} 个区域 / {} MB），建议使用外部工具提取后手动导入密钥",
+                budget_secs,
+                stats.regions_scanned,
+                stats.bytes_scanned / (1024 * 1024)
+            )
+        } else {
+            "未在运行内存中匹配到可解密数据库的密钥，建议使用外部工具提取后在此手动导入。".to_string()
+        });
     }
+    (found, stats)
+}
+
+pub fn scan_process_memory_for_keys(
+    pid: u32,
+    db_files: &BTreeMap<String, PathBuf>,
+) -> (BTreeMap<String, String>, Option<String>) {
+    let (found, stats) = scan_process_memory_with_stats(pid, db_files, 12);
+    (found, stats.mem_error)
+}
+
+pub fn run_debug_scan_keys_cli(db_dir_override: Option<&str>) -> i32 {
+    println!("=== AGY WeChat Bridge Linux Key Scan Debugger ===");
+    let uid = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .map(|l| l.trim().to_string())
+        })
+        .unwrap_or_else(|| "Uid: unknown".to_string());
+    let ptrace_scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "N/A".to_string());
+    println!("Process {} | yama/ptrace_scope = {}", uid, ptrace_scope);
+
+    let res = detect_db_dir_detailed(db_dir_override.unwrap_or(""));
+    let Some(ref db_dir) = res.path else {
+        println!("✘ WeChat DB root NOT found. Checked:");
+        for c in &res.checked {
+            println!("  - {}", c);
+        }
+        return 2;
+    };
+    println!("✔ DB Root: {} (source: {})", db_dir.display(), res.source);
+
+    let accounts = find_account_dirs(db_dir);
+    let Some(acc) = accounts.last() else {
+        println!("✘ No account db_storage dir under {}", db_dir.display());
+        return 3;
+    };
+    println!("✔ Account Dir: {}", acc.display());
+
+    let db_files = collect_db_files(acc);
+    println!("Found {} .db files. Sample salts:", db_files.len());
+    for (rel, full) in db_files.iter().take(4) {
+        let sz = fs::metadata(full).map(|m| m.len()).unwrap_or(0);
+        let salt_s = read_db_salt(full)
+            .map(|s| hex::encode(s))
+            .unwrap_or_else(|| "<plain/unreadable>".to_string());
+        println!("  - {} ({} bytes, salt={})", rel, sz, salt_s);
+    }
+
+    let all_pids = find_linux_wechat_pids();
+    let (db_holders, children) = split_wechat_pids_by_db_handle(all_pids);
+    println!(
+        "WeChat PIDs: {} total | DB-holders: {:?} | other children: {:?}",
+        db_holders.len() + children.len(),
+        db_holders,
+        children
+    );
+    let target_pids = if !db_holders.is_empty() {
+        db_holders
+    } else {
+        children
+    };
+    if target_pids.is_empty() {
+        println!("✘ No running WeChat process detected.");
+        return 4;
+    }
+
+    let mut total_found = 0usize;
+    for pid in target_pids {
+        let comm = fs::read_to_string(format!("/proc/{}/comm", pid))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        println!("Scanning PID {} (comm={})...", pid, comm);
+        let (found, st) = scan_process_memory_with_stats(pid, &db_files, 15);
+        println!(
+            "  Stats: regions={}/{}, read={:.1} MB, time={}ms, timeout={}",
+            st.regions_scanned,
+            st.regions_total,
+            st.bytes_scanned as f64 / (1024.0 * 1024.0),
+            st.elapsed_ms,
+            st.timed_out
+        );
+        println!(
+            "  Candidates: pragma={}, salt_hex={}, binary={}, wcdb={}, pbkdf2_checks={}",
+            st.pragma_cands, st.salt_hex_cands, st.binary_cands, st.wcdb_cands, st.passphrase_checks
+        );
+        if let Some(ref err) = st.mem_error {
+            println!("  Note/Err: {}", err);
+        }
+        for (rel, hex_k) in &found {
+            let preview = if hex_k.len() >= 12 {
+                format!("{}...{} (len={})", &hex_k[..6], &hex_k[hex_k.len() - 6..], hex_k.len())
+            } else {
+                format!("len={}", hex_k.len())
+            };
+            println!("  ✔ MATCHED {}: {}", rel, preview);
+        }
+        total_found += found.len();
+    }
+
+    if total_found == 0 && ptrace_scope != "0" && !uid.contains("\t0\t") {
+        println!(
+            "Tip: ptrace_scope is {}, try running as root: sudo $0 --debug-scan-keys --db-dir \"{}\"",
+            ptrace_scope,
+            db_dir.display()
+        );
+    }
+    if total_found > 0 { 0 } else { 1 }
 }
 
 pub fn run_privileged_key_extract_cli(out_json_path: &str, db_dir_override: Option<&str>) -> i32 {
@@ -281,7 +476,7 @@ pub fn run_privileged_key_extract_cli(out_json_path: &str, db_dir_override: Opti
         return 3;
     };
     let db_files = collect_db_files(acc);
-    let pids = prioritize_wechat_pids(find_linux_wechat_pids());
+    let pids = select_target_wechat_pids();
     if pids.is_empty() {
         eprintln!("未检测到正在运行的 Linux 微信进程");
         return 4;
@@ -320,7 +515,7 @@ pub fn ensure_keys_for_db(
     key_store: &WeChatKeyStore,
     db_files: &BTreeMap<String, PathBuf>,
 ) -> (bool, String) {
-    let pids = prioritize_wechat_pids(find_linux_wechat_pids());
+    let pids = select_target_wechat_pids();
     if pids.is_empty() {
         return (false, "未检测到正在运行的 Linux 微信进程，请先登录微信".to_string());
     }

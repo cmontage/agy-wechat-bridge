@@ -44,6 +44,10 @@ struct CliArgs {
     /// Internal helper (Linux): explicit WeChat DB directory passed under pkexec
     #[arg(long)]
     db_dir: Option<String>,
+
+    /// Debug WeChat SQLCipher memory scan with masked stats and exit
+    #[arg(long)]
+    debug_scan_keys: bool,
 }
 
 fn get_wakeup_port_path() -> PathBuf {
@@ -138,6 +142,20 @@ fn main() {
     let args = CliArgs::parse();
     if let Some(ref d) = args.data_dir {
         runtime_paths::set_data_dir_override(Some(d));
+    }
+
+    if args.debug_scan_keys {
+        #[cfg(target_os = "linux")]
+        {
+            std::process::exit(bridge::linux_backend::run_debug_scan_keys_cli(
+                args.db_dir.as_deref(),
+            ));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("--debug-scan-keys is currently implemented for Linux.");
+            std::process::exit(2);
+        }
     }
 
     if let Some(ref out_json) = args.extract_linux_keys {

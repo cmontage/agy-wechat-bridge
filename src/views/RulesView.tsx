@@ -25,6 +25,8 @@ export function RulesView() {
 
   const [pickerTarget, setPickerTarget] = useState<null | "masters" | "whitelist" | "groups">(null);
   const [toast, setToast] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     Promise.all([api.getConfig(), api.getRuntimePathsInfo()]).then(([cfg, paths]) => {
@@ -61,41 +63,51 @@ export function RulesView() {
       .filter(Boolean);
 
   const handleSave = async () => {
-    const cfg = await api.getConfig();
-    const curGroup = cfg.group_chat || {};
-    const curRb = curGroup.repeat_buster || {};
+    if (saving) return;
+    setSaving(true);
+    setErrorMsg("");
+    setToast("");
+    try {
+      const cfg = await api.getConfig();
+      const curGroup = cfg.group_chat || {};
+      const curRb = curGroup.repeat_buster || {};
 
-    await api.updateConfigSection("permissions", {
-      masters: splitLines(masters),
-      inbound_whitelist: splitLines(whitelist),
-      blocklist: splitLines(blocklist),
-      stranger_chat_only: strangerOnly,
-    });
-    await api.updateConfigSection("group_chat", {
-      ...curGroup,
-      aliases: aliases
-        .split(/[、,，\n]+/)
-        .map((x) => x.trim())
-        .filter(Boolean),
-      active_groups: splitLines(activeGroups),
-      context_history_count: Number(ctxCount) || 6,
-      reply_interval_seconds: Number(replyInterval) || 30,
-      max_replies_per_hour: Number(maxPerHour) || 6,
-      diary_enabled: diaryEnabled,
-      diary_dir: diaryDir.trim(),
-      repeat_buster: {
-        ...curRb,
-        enabled: repeatEnabled,
-        mode: repeatMode,
-      },
-    });
-    await api.updateConfigSection("memes", {
-      ...(cfg.memes || {}),
-      enabled: memeEnabled,
-      send_probability: Number(memeProb) || 0,
-    });
-    setToast("全部规则已保存");
-    setTimeout(() => setToast(""), 2500);
+      await api.updateConfigSection("permissions", {
+        masters: splitLines(masters),
+        inbound_whitelist: splitLines(whitelist),
+        blocklist: splitLines(blocklist),
+        stranger_chat_only: strangerOnly,
+      });
+      await api.updateConfigSection("group_chat", {
+        ...curGroup,
+        aliases: aliases
+          .split(/[、,，\n]+/)
+          .map((x) => x.trim())
+          .filter(Boolean),
+        active_groups: splitLines(activeGroups),
+        context_history_count: Number(ctxCount) || 6,
+        reply_interval_seconds: Number(replyInterval) || 30,
+        max_replies_per_hour: Number(maxPerHour) || 6,
+        diary_enabled: diaryEnabled,
+        diary_dir: diaryDir.trim(),
+        repeat_buster: {
+          ...curRb,
+          enabled: repeatEnabled,
+          mode: repeatMode,
+        },
+      });
+      await api.updateConfigSection("memes", {
+        ...(cfg.memes || {}),
+        enabled: memeEnabled,
+        send_probability: Number(memeProb) || 0,
+      });
+      setToast("全部规则已保存");
+      setTimeout(() => setToast(""), 2500);
+    } catch (err) {
+      setErrorMsg(`保存失败: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const appendPicked = (items: ChatItem[]) => {
@@ -122,10 +134,15 @@ export function RulesView() {
           </p>
         </div>
         <div className="flex items-center gap-3">
+          {errorMsg && <span className="text-xs text-rose-400">{errorMsg}</span>}
           {toast && <span className="text-xs text-[#e4b863]">{toast}</span>}
-          <button onClick={handleSave} className="btn-champagne px-5 h-[38px] text-sm flex items-center gap-2">
+          <button
+            onClick={handleSave}
+            disabled={saving}
+            className="btn-champagne px-5 h-[38px] text-sm flex items-center gap-2 disabled:opacity-60 disabled:cursor-wait"
+          >
             <Save className="w-4 h-4" />
-            保存全部规则
+            {saving ? "保存中..." : "保存全部规则"}
           </button>
         </div>
       </div>

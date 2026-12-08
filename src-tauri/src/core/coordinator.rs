@@ -169,7 +169,8 @@ impl BridgeCoordinator {
                 buf.pop_front();
             }
         }
-        if let Some(cb) = self.log_emitter.read().unwrap().as_ref() {
+        let cb = self.log_emitter.read().unwrap().clone();
+        if let Some(cb) = cb {
             cb(line);
         }
     }
@@ -189,7 +190,8 @@ impl BridgeCoordinator {
 
     pub fn emit_status(&self) {
         let st = self.get_status();
-        if let Some(cb) = self.status_emitter.read().unwrap().as_ref() {
+        let cb = self.status_emitter.read().unwrap().clone();
+        if let Some(cb) = cb {
             cb(st);
         }
     }
@@ -202,7 +204,8 @@ impl BridgeCoordinator {
                 buf.pop_front();
             }
         }
-        if let Some(cb) = self.msg_emitter.read().unwrap().as_ref() {
+        let cb = self.msg_emitter.read().unwrap().clone();
+        if let Some(cb) = cb {
             cb(item);
         }
     }

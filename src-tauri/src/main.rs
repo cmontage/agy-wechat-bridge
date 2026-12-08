@@ -138,6 +138,27 @@ fn run_headless_daemon() -> i32 {
     0
 }
 
+#[cfg(target_os = "linux")]
+fn apply_linux_webkit_workarounds() {
+    // WebKitGTK's DMABUF renderer and GPU compositing can freeze the UI on Linux when
+    // /dev/dri/renderD128 is inaccessible (PermissionDenied) or under driver/XFCE quirks.
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+    if std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+        let render_node = std::path::Path::new("/dev/dri/renderD128");
+        if render_node.exists()
+            && OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(render_node)
+                .is_err()
+        {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+        }
+    }
+}
+
 fn main() {
     let args = CliArgs::parse();
     if let Some(ref d) = args.data_dir {
@@ -189,7 +210,7 @@ fn main() {
                 println!("[提示] 已唤醒正在运行的主窗口。");
             } else {
                 eprintln!(
-                    "[提示] 检测到已有实例正在运行（可能驻留在系统托盘或后台守护模式）。如需重启请先退出托盘进程或执行 pkill -x agy-wechat-bridge。"
+                    "[提示] 检测到已有实例正在运行（可能驻留在系统托盘或后台守护模式）。如需重启请先退出托盘进程或执行 pkill -f agy-wechat-bridge。"
                 );
             }
             return;
@@ -199,6 +220,9 @@ fn main() {
     if args.headless {
         std::process::exit(run_headless_daemon());
     }
+
+    #[cfg(target_os = "linux")]
+    apply_linux_webkit_workarounds();
 
     let coordinator = BridgeCoordinator::new();
     let coord_for_setup = coordinator.clone();

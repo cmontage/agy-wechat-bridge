@@ -19,6 +19,8 @@ export function PersonaView({ onSaved }: Props) {
   const [skipPermissions, setSkipPermissions] = useState(true);
   const [extraArgs, setExtraArgs] = useState("");
   const [toast, setToast] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     Promise.all([api.getConfig(), api.getPersonas()]).then(([cfg, ps]) => {
@@ -50,24 +52,34 @@ export function PersonaView({ onSaved }: Props) {
   };
 
   const handleSave = async () => {
-    const finalCustom = activePreset === "custom" ? promptText : customPrompt;
-    setCustomPrompt(finalCustom);
-    await api.updateConfigSection("persona", {
-      bot_name: botName.trim(),
-      active_preset: activePreset,
-      custom_prompt: finalCustom,
-    });
-    await api.updateConfigSection("agy", {
-      cli_path: cliPath.trim() || "agy",
-      model: model.trim(),
-      effort: effort.trim(),
-      timeout_seconds: Number(timeoutSec) || 60,
-      skip_permissions: skipPermissions,
-      extra_args: extraArgs.trim(),
-    });
-    onSaved();
-    setToast("已保存并同步至 GEMINI.md");
-    setTimeout(() => setToast(""), 2500);
+    if (saving) return;
+    setSaving(true);
+    setErrorMsg("");
+    setToast("");
+    try {
+      const finalCustom = activePreset === "custom" ? promptText : customPrompt;
+      setCustomPrompt(finalCustom);
+      await api.updateConfigSection("persona", {
+        bot_name: botName.trim(),
+        active_preset: activePreset,
+        custom_prompt: finalCustom,
+      });
+      await api.updateConfigSection("agy", {
+        cli_path: cliPath.trim() || "agy",
+        model: model.trim(),
+        effort: effort.trim(),
+        timeout_seconds: Number(timeoutSec) || 60,
+        skip_permissions: skipPermissions,
+        extra_args: extraArgs.trim(),
+      });
+      onSaved();
+      setToast("已保存并同步至 GEMINI.md");
+      setTimeout(() => setToast(""), 2500);
+    } catch (err) {
+      setErrorMsg(`保存失败: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -83,10 +95,15 @@ export function PersonaView({ onSaved }: Props) {
           </p>
         </div>
         <div className="flex items-center gap-3">
+          {errorMsg && <span className="text-xs text-rose-400">{errorMsg}</span>}
           {toast && <span className="text-xs text-[#e4b863]">{toast}</span>}
-          <button onClick={handleSave} className="btn-champagne px-5 h-[38px] text-sm flex items-center gap-2">
+          <button
+            onClick={handleSave}
+            disabled={saving}
+            className="btn-champagne px-5 h-[38px] text-sm flex items-center gap-2 disabled:opacity-60 disabled:cursor-wait"
+          >
             <Save className="w-4 h-4" />
-            保存人设与模型
+            {saving ? "保存中..." : "保存人设与模型"}
           </button>
         </div>
       </div>

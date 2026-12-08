@@ -11,6 +11,8 @@ interface Props {
 
 export function DashboardView({ status, logs, messages, onRefresh }: Props) {
   const [copiedLogs, setCopiedLogs] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState("");
 
   const handleCopyLogs = async () => {
     const ok = await copyTextSafe(logs.join("\n"));
@@ -20,20 +22,33 @@ export function DashboardView({ status, logs, messages, onRefresh }: Props) {
     }
   };
   const toggleBridge = async () => {
-    if (status.is_running) {
-      await api.stopBridge();
-    } else {
-      const res = await api.startBridge();
-      if (!res.ok) {
-        alert(`无法启动桥接服务:\n${res.message}`);
+    if (busy) return;
+    setBusy(true);
+    setActionError("");
+    try {
+      if (status.is_running) {
+        await api.stopBridge();
+      } else {
+        const res = await api.startBridge();
+        if (!res.ok) {
+          setActionError(`无法启动桥接服务：${res.message}`);
+        }
       }
+      onRefresh();
+    } catch (err) {
+      setActionError(`操作失败：${String(err)}`);
+    } finally {
+      setBusy(false);
     }
-    onRefresh();
   };
 
   const toggleDryRun = async () => {
-    await api.setConfigValue("general", "dry_run", !status.dry_run);
-    onRefresh();
+    try {
+      await api.setConfigValue("general", "dry_run", !status.dry_run);
+      onRefresh();
+    } catch (err) {
+      setActionError(`切换模式失败：${String(err)}`);
+    }
   };
 
   const tiles = [
@@ -75,22 +90,35 @@ export function DashboardView({ status, logs, messages, onRefresh }: Props) {
 
           <button
             onClick={toggleBridge}
-            className="btn-champagne px-5 h-[38px] text-sm flex items-center gap-2"
+            disabled={busy}
+            className="btn-champagne px-5 h-[38px] text-sm flex items-center gap-2 disabled:opacity-60 disabled:cursor-wait"
           >
             {status.is_running ? (
               <>
                 <Square className="w-4 h-4 fill-current" />
-                停止桥接服务
+                {busy ? "停止中..." : "停止桥接服务"}
               </>
             ) : (
               <>
                 <Play className="w-4 h-4 fill-current" />
-                启动桥接服务
+                {busy ? "启动中..." : "启动桥接服务"}
               </>
             )}
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="glass-panel px-4 py-2.5 border border-rose-400/40 bg-rose-500/10 flex items-center justify-between gap-3 text-xs text-rose-200 select-text">
+          <span className="break-all">{actionError}</span>
+          <button
+            onClick={() => setActionError("")}
+            className="btn-glass px-2.5 py-1 text-[11px] shrink-0"
+          >
+            关闭
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {tiles.map((t) => {

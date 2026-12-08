@@ -54,7 +54,7 @@ case "${CMD}" in
   run)
     npm run build
     cargo build --manifest-path "src-tauri/Cargo.toml" --features custom-protocol
-    pkill -x agy-wechat-bridge || true
+    pkill -f 'target/debug/agy-wechat-bridge' || true
     exec "${ROOT_DIR}/src-tauri/target/debug/agy-wechat-bridge" "$@"
     ;;
   deb)

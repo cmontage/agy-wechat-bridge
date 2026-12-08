@@ -69,12 +69,17 @@ pub async fn start_bridge(state: tauri::State<'_, AppState>) -> Result<ActionRes
 }
 
 #[tauri::command]
-pub fn stop_bridge(state: tauri::State<'_, AppState>) -> ActionResult {
-    state.coordinator.stop_bridge();
-    ActionResult {
-        ok: true,
-        message: "桥接服务已停止".to_string(),
-    }
+pub async fn stop_bridge(state: tauri::State<'_, AppState>) -> Result<ActionResult, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        coord.stop_bridge();
+        ActionResult {
+            ok: true,
+            message: "桥接服务已停止".to_string(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -91,35 +96,47 @@ fn sync_agy_driver_if_needed(coord: &BridgeCoordinator, section: &str) {
 }
 
 #[tauri::command]
-pub fn set_config_value(
+pub async fn set_config_value(
     state: tauri::State<'_, AppState>,
     section: String,
     key: String,
     value: Value,
-) -> ActionResult {
-    state.coordinator.config_mgr.set_value(&section, &key, value, true);
-    sync_agy_driver_if_needed(&state.coordinator, &section);
-    state.coordinator.emit_status();
-    ActionResult {
-        ok: true,
-        message: "已保存".to_string(),
-    }
+) -> Result<ActionResult, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        coord.config_mgr.set_value(&section, &key, value, true);
+        sync_agy_driver_if_needed(&coord, &section);
+        coord.emit_status();
+        ActionResult {
+            ok: true,
+            message: "已保存".to_string(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn update_config_section(
+pub async fn update_config_section(
     state: tauri::State<'_, AppState>,
     section: String,
     values: serde_json::Map<String, Value>,
-) -> ActionResult {
-    state.coordinator.config_mgr.update_section(&section, values, true);
-    sync_agy_driver_if_needed(&state.coordinator, &section);
-    state.coordinator.meme_mgr.reload();
-    state.coordinator.emit_status();
-    ActionResult {
-        ok: true,
-        message: "配置已保存".to_string(),
-    }
+) -> Result<ActionResult, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        coord.config_mgr.update_section(&section, values, true);
+        sync_agy_driver_if_needed(&coord, &section);
+        if section == "memes" {
+            coord.meme_mgr.reload();
+        }
+        coord.emit_status();
+        ActionResult {
+            ok: true,
+            message: "配置已保存".to_string(),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -272,8 +289,11 @@ pub fn delete_todo(state: tauri::State<'_, AppState>, id: i64) -> ActionResult {
 }
 
 #[tauri::command]
-pub fn list_wechat_chats(state: tauri::State<'_, AppState>) -> Vec<ChatItem> {
-    state.coordinator.wechat_worker.get_all_available_chats()
+pub async fn list_wechat_chats(state: tauri::State<'_, AppState>) -> Result<Vec<ChatItem>, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || coord.wechat_worker.get_all_available_chats())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -312,19 +332,30 @@ pub async fn test_send_wechat(
 }
 
 #[tauri::command]
-pub fn test_meme_query(state: tauri::State<'_, AppState>, query: String) -> serde_json::Value {
-    state.coordinator.meme_mgr.reload();
-    let emotions = state.coordinator.meme_mgr.get_available_emotions();
-    let matched = state.coordinator.meme_mgr.match_meme(&query);
-    serde_json::json!({
-        "matched_path": matched,
-        "emotions": emotions,
+pub async fn test_meme_query(
+    state: tauri::State<'_, AppState>,
+    query: String,
+) -> Result<serde_json::Value, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        coord.meme_mgr.reload();
+        let emotions = coord.meme_mgr.get_available_emotions();
+        let matched = coord.meme_mgr.match_meme(&query);
+        serde_json::json!({
+            "matched_path": matched,
+            "emotions": emotions,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn get_meme_emotions(state: tauri::State<'_, AppState>) -> Vec<String> {
-    state.coordinator.meme_mgr.get_available_emotions()
+pub async fn get_meme_emotions(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || coord.meme_mgr.get_available_emotions())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

@@ -1,0 +1,1231 @@
+use crate::core::runtime_paths;
+use aes::cipher::{BlockDecryptMut, KeyIvInit};
+use cbc::Decryptor;
+use md5::{Digest, Md5};
+use pbkdf2::pbkdf2_hmac;
+use regex::Regex;
+use rusqlite::{params, Connection, OpenFlags, Row};
+use serde::{Deserialize, Serialize};
+use sha2::Sha512;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, UNIX_EPOCH};
+use walkdir::WalkDir;
+
+type Aes256CbcDec = Decryptor<aes::Aes256>;
+
+pub const PAGE_SZ: usize = 4096;
+pub const RESERVE_SZ: usize = 80;
+pub const KDF_ITER: u32 = 256_000;
+pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatItem {
+    pub id: String,
+    pub name: String,
+    pub nickname: String,
+    pub remark: String,
+    pub member_count: usize,
+    #[serde(rename = "type")]
+    pub chat_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeChatMessage {
+    pub username: String,
+    pub sender_username: String,
+    pub local_id: i64,
+    pub local_type: i64,
+    pub content: String,
+    pub raw_content: String,
+    pub create_time: f64,
+    pub sort_seq: i64,
+    pub server_id: String,
+    pub status: i64,
+    pub origin_source: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct KeyStoreData {
+    #[serde(default)]
+    pub keys: BTreeMap<String, String>,
+    #[serde(default)]
+    pub master_key: String,
+    #[serde(default)]
+    pub passphrase: String,
+}
+
+#[derive(Clone)]
+pub struct WeChatKeyStore {
+    keys_path: PathBuf,
+    data: Arc<RwLock<KeyStoreData>>,
+}
+
+impl WeChatKeyStore {
+    pub fn load_default() -> Self {
+        Self::new(runtime_paths::get_keys_path())
+    }
+
+    pub fn new(keys_path: PathBuf) -> Self {
+        let store = Self {
+            keys_path,
+            data: Arc::new(RwLock::new(KeyStoreData::default())),
+        };
+        store.reload();
+        store
+    }
+
+    pub fn reload(&self) {
+        if self.keys_path.exists() {
+            if let Ok(txt) = fs::read_to_string(&self.keys_path) {
+                if let Ok(parsed) = serde_json::from_str::<KeyStoreData>(&txt) {
+                    *self.data.write().unwrap() = parsed;
+                }
+            }
+        }
+    }
+
+    pub fn save(&self) {
+        if let Some(parent) = self.keys_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let guard = self.data.read().unwrap();
+        if let Ok(pretty) = serde_json::to_string_pretty(&*guard) {
+            let _ = fs::write(&self.keys_path, pretty);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.keys_path, fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    pub fn get_key_for_db(&self, rel_path: &str) -> Option<(Vec<u8>, bool)> {
+        let norm = rel_path.replace('\\', "/");
+        let base = Path::new(&norm)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let guard = self.data.read().unwrap();
+        if let Some(h) = guard.keys.get(&norm).or_else(|| guard.keys.get(base)) {
+            if let Ok(bytes) = hex::decode(h.trim()) {
+                return Some((bytes, false));
+            }
+        }
+        let mk = guard.master_key.trim();
+        if !mk.is_empty() {
+            if let Ok(bytes) = hex::decode(mk) {
+                return Some((bytes, false));
+            }
+            return Some((mk.as_bytes().to_vec(), true));
+        }
+        let pp = guard.passphrase.trim();
+        if !pp.is_empty() {
+            return Some((pp.as_bytes().to_vec(), true));
+        }
+        None
+    }
+
+    pub fn set_db_keys(
+        &self,
+        per_db_hex: BTreeMap<String, String>,
+        master_key: &str,
+        passphrase: &str,
+    ) {
+        {
+            let mut guard = self.data.write().unwrap();
+            for (k, v) in per_db_hex {
+                guard.keys.insert(k, v);
+            }
+            if !master_key.trim().is_empty() {
+                guard.master_key = master_key.trim().to_string();
+            }
+            if !passphrase.trim().is_empty() {
+                guard.passphrase = passphrase.trim().to_string();
+            }
+        }
+        self.save();
+    }
+
+    pub fn import_keys(
+        &self,
+        raw_text: &str,
+        db_files: Option<&BTreeMap<String, PathBuf>>,
+    ) -> (bool, String) {
+        let text = raw_text.trim();
+        if text.is_empty() {
+            return (
+                false,
+                "输入为空，请粘贴 JSON 密钥映射或 64/96 位十六进制密钥".to_string(),
+            );
+        }
+
+        let hex_re = Regex::new(r"^[0-9a-fA-F]{64,96}$").unwrap();
+        let single_re = Regex::new(r"^(?:[xX]')?([0-9a-fA-F]{64}|[0-9a-fA-F]{96})'?$").unwrap();
+        let mut parsed_per_db: BTreeMap<String, String> = BTreeMap::new();
+        let mut parsed_master = String::new();
+        let mut parsed_passphrase = String::new();
+
+        if text.starts_with('{') {
+            match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(serde_json::Value::Object(map)) => {
+                    if let Some(serde_json::Value::Object(kmap)) = map.get("keys") {
+                        for (k, v) in kmap {
+                            if let Some(s) = v.as_str() {
+                                let st = s.trim();
+                                if hex_re.is_match(st) {
+                                    parsed_per_db
+                                        .insert(k.replace('\\', "/"), st.to_lowercase());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(mk) = map.get("master_key").and_then(|v| v.as_str()) {
+                        if !mk.trim().is_empty() {
+                            parsed_master = mk.trim().to_string();
+                        }
+                    }
+                    if let Some(pp) = map.get("passphrase").and_then(|v| v.as_str()) {
+                        if !pp.trim().is_empty() {
+                            parsed_passphrase = pp.trim().to_string();
+                        }
+                    }
+                    for (k, v) in map {
+                        if !matches!(k.as_str(), "keys" | "master_key" | "passphrase") {
+                            if let Some(s) = v.as_str() {
+                                let st = s.trim();
+                                if hex_re.is_match(st) {
+                                    parsed_per_db
+                                        .insert(k.replace('\\', "/"), st.to_lowercase());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => return (false, "JSON 顶层必须是对象".to_string()),
+                Err(e) => return (false, format!("JSON 格式解析失败: {}", e)),
+            }
+        } else if let Some(cap) = single_re.captures(text) {
+            parsed_master = cap[1].to_lowercase();
+        } else {
+            for line in text.lines() {
+                let ln = line.trim();
+                if ln.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = ln.split_once('=') {
+                    let vt = v.trim().trim_matches('\'').trim_matches('"');
+                    if hex_re.is_match(vt) {
+                        parsed_per_db.insert(k.trim().replace('\\', "/"), vt.to_lowercase());
+                    }
+                }
+            }
+            if parsed_per_db.is_empty() {
+                return (
+                    false,
+                    "未识别到有效的 64/96 位十六进制 SQLCipher 密钥或 JSON 配置".to_string(),
+                );
+            }
+        }
+
+        let mut verified = 0usize;
+        if let Some(files) = db_files {
+            if !parsed_per_db.is_empty() {
+                for (rel, full) in files {
+                    let base = Path::new(rel)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if let Some(h) = parsed_per_db.get(rel).or_else(|| parsed_per_db.get(base)) {
+                        if let Ok(kb) = hex::decode(h) {
+                            if verify_key_on_db(full, &kb, false) {
+                                verified += 1;
+                            }
+                        }
+                    }
+                }
+            } else if !parsed_master.is_empty() {
+                if let Ok(kb) = hex::decode(&parsed_master) {
+                    for (rel, full) in files {
+                        if verify_key_on_db(full, &kb, false) {
+                            parsed_per_db.insert(rel.clone(), parsed_master.clone());
+                            verified += 1;
+                        }
+                    }
+                }
+            } else if !parsed_passphrase.is_empty() {
+                let pb = parsed_passphrase.as_bytes();
+                for full in files.values() {
+                    if verify_key_on_db(full, pb, true) {
+                        verified += 1;
+                    }
+                }
+            }
+            if verified == 0 {
+                return (
+                    false,
+                    "提供的密钥无法通过当前本地微信数据库首页校验，请确认密钥与当前账号匹配"
+                        .to_string(),
+                );
+            }
+        }
+
+        self.set_db_keys(parsed_per_db, &parsed_master, &parsed_passphrase);
+        let detail = if db_files.is_some() {
+            format!("已校验 {} 个数据库", verified)
+        } else {
+            "已保存密钥（待连接数据库时校验）".to_string()
+        };
+        (true, format!("SQLCipher 密钥导入成功 ({})", detail))
+    }
+}
+
+pub fn derive_sqlcipher4_key(passphrase: &[u8], salt: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    pbkdf2_hmac::<Sha512>(passphrase, salt, KDF_ITER, &mut out);
+    out
+}
+
+pub fn decrypt_page(
+    key_material: &[u8],
+    page: &[u8],
+    pgno: usize,
+    is_passphrase: bool,
+    page1_salt: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    if page.len() != PAGE_SZ {
+        anyhow::bail!("Expected {}-byte page, got {}", PAGE_SZ, page.len());
+    }
+    let aes_key: Vec<u8> = if is_passphrase || (key_material.len() != 32 && key_material.len() != 48) {
+        derive_sqlcipher4_key(key_material, page1_salt).to_vec()
+    } else {
+        key_material[..32].to_vec()
+    };
+
+    let iv = &page[PAGE_SZ - RESERVE_SZ..PAGE_SZ - RESERVE_SZ + 16];
+    let dec = Aes256CbcDec::new_from_slices(&aes_key, iv)
+        .map_err(|e| anyhow::anyhow!("Cipher init error: {:?}", e))?;
+
+    let mut out = vec![0u8; PAGE_SZ];
+    if pgno == 1 {
+        let mut body = page[16..PAGE_SZ - RESERVE_SZ].to_vec();
+        // Page encrypted body is exact multiple of 16 bytes (4000 bytes), no PKCS7 padding
+        for chunk in body.chunks_exact_mut(16) {
+            // decrypt block-by-block with chaining via cbc crate decrypt_padded_mut::<NoPadding>
+            let _ = chunk;
+        }
+        let plain_slice = dec
+            .decrypt_padded_mut::<aes::cipher::block_padding::NoPadding>(&mut body)
+            .map_err(|e| anyhow::anyhow!("CBC decrypt error: {:?}", e))?;
+        if key_material.len() == 48 && !is_passphrase {
+            out[..16].copy_from_slice(&page[..16]);
+        } else {
+            out[..16].copy_from_slice(SQLITE_MAGIC);
+        }
+        out[16..PAGE_SZ - RESERVE_SZ].copy_from_slice(plain_slice);
+    } else {
+        let mut body = page[..PAGE_SZ - RESERVE_SZ].to_vec();
+        let plain_slice = dec
+            .decrypt_padded_mut::<aes::cipher::block_padding::NoPadding>(&mut body)
+            .map_err(|e| anyhow::anyhow!("CBC decrypt error: {:?}", e))?;
+        out[..PAGE_SZ - RESERVE_SZ].copy_from_slice(plain_slice);
+    }
+    Ok(out)
+}
+
+pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool) -> bool {
+    let mut f = match File::open(db_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut page1 = [0u8; PAGE_SZ];
+    if f.read_exact(&mut page1).is_err() {
+        return false;
+    }
+    if &page1[..16] == SQLITE_MAGIC {
+        return true;
+    }
+    let salt = &page1[..16];
+    match decrypt_page(key_material, &page1, 1, is_passphrase, salt) {
+        Ok(plain1) => {
+            if &plain1[..16] != SQLITE_MAGIC {
+                return false;
+            }
+            let pgsz = u16::from_be_bytes([plain1[16], plain1[17]]);
+            pgsz == PAGE_SZ as u16 || pgsz == 1
+        }
+        Err(_) => false,
+    }
+}
+
+fn read_wal_frames(wal_path: &Path) -> HashMap<usize, Vec<u8>> {
+    let mut frames = HashMap::new();
+    let meta = match fs::metadata(wal_path) {
+        Ok(m) => m,
+        Err(_) => return frames,
+    };
+    if meta.len() < (32 + 24 + PAGE_SZ) as u64 {
+        return frames;
+    }
+    let mut f = match File::open(wal_path) {
+        Ok(f) => f,
+        Err(_) => return frames,
+    };
+    let mut hdr = [0u8; 32];
+    if f.read_exact(&mut hdr).is_err() {
+        return frames;
+    }
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if magic != 0x377F0682 && magic != 0x377F0683 {
+        return frames;
+    }
+    let wal_pgsz = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if wal_pgsz != PAGE_SZ {
+        return frames;
+    }
+    let salt1 = &hdr[16..20];
+    let salt2 = &hdr[20..24];
+    let mut fh = [0u8; 24];
+    loop {
+        if f.read_exact(&mut fh).is_err() {
+            break;
+        }
+        let pgno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]) as usize;
+        let mut page = vec![0u8; PAGE_SZ];
+        if f.read_exact(&mut page).is_err() {
+            break;
+        }
+        if &fh[8..12] != salt1 || &fh[12..16] != salt2 {
+            break;
+        }
+        if pgno >= 1 {
+            frames.insert(pgno, page);
+        }
+    }
+    frames
+}
+
+fn build_stamp(src_db: &Path) -> String {
+    let db_meta = fs::metadata(src_db).ok();
+    let db_mtime = db_meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let db_sz = db_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+    let wal_path = PathBuf::from(format!("{}-wal", src_db.to_string_lossy()));
+    let (wm, ws) = if let Ok(wm_meta) = fs::metadata(&wal_path) {
+        let mt = wm_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        (mt, wm_meta.len())
+    } else {
+        (0, 0)
+    };
+    format!("v1,{},{},{}:{}", db_mtime, db_sz, wm, ws)
+}
+
+pub fn decrypt_db_to_snapshot(
+    src_db: &Path,
+    dst_db: &Path,
+    key_material: &[u8],
+    is_passphrase: bool,
+) -> bool {
+    if !src_db.exists() {
+        return false;
+    }
+    let stamp_path = PathBuf::from(format!("{}.stamp", dst_db.to_string_lossy()));
+    let cur_stamp = build_stamp(src_db);
+    if dst_db.exists() && stamp_path.exists() {
+        if let Ok(prev) = fs::read_to_string(&stamp_path) {
+            if prev.trim() == cur_stamp {
+                return true;
+            }
+        }
+    }
+
+    if let Some(parent) = dst_db.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp_dst = PathBuf::from(format!("{}.tmp.{}", dst_db.to_string_lossy(), std::process::id()));
+
+    let res = (|| -> bool {
+        let file_sz = fs::metadata(src_db).map(|m| m.len() as usize).unwrap_or(0);
+        if file_sz < PAGE_SZ {
+            return false;
+        }
+        let mut src_f = match File::open(src_db) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let mut first_page = [0u8; PAGE_SZ];
+        if src_f.read_exact(&mut first_page).is_err() {
+            return false;
+        }
+        let is_plain = &first_page[..16] == SQLITE_MAGIC;
+        let page1_salt = first_page[..16].to_vec();
+        let _ = src_f.seek(SeekFrom::Start(0));
+
+        let wal_path = PathBuf::from(format!("{}-wal", src_db.to_string_lossy()));
+        let wal_frames = read_wal_frames(&wal_path);
+        let total_pages = (file_sz / PAGE_SZ).max(*wal_frames.keys().max().unwrap_or(&0));
+
+        let mut out_f = match File::create(&tmp_dst) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+
+        for pgno in 1..=total_pages {
+            let mut file_buf = vec![0u8; PAGE_SZ];
+            let has_file_page = if (pgno - 1) * PAGE_SZ < file_sz {
+                src_f.read_exact(&mut file_buf).is_ok()
+            } else {
+                false
+            };
+            let raw_page = match wal_frames.get(&pgno) {
+                Some(wp) => wp.as_slice(),
+                None if has_file_page => file_buf.as_slice(),
+                None => continue,
+            };
+            if is_plain {
+                if out_f.write_all(raw_page).is_err() {
+                    return false;
+                }
+            } else {
+                match decrypt_page(key_material, raw_page, pgno, is_passphrase, &page1_salt) {
+                    Ok(plain) => {
+                        if out_f.write_all(&plain).is_err() {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        drop(out_f);
+
+        let conn = match Connection::open_with_flags(&tmp_dst, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let ok_check = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            .map(|s| s.eq_ignore_ascii_case("ok"))
+            .unwrap_or(false);
+        drop(conn);
+        if !ok_check {
+            return false;
+        }
+
+        if fs::rename(&tmp_dst, dst_db).is_err() {
+            if fs::copy(&tmp_dst, dst_db).is_err() {
+                return false;
+            }
+            let _ = fs::remove_file(&tmp_dst);
+        }
+        let _ = fs::write(&stamp_path, cur_stamp);
+        true
+    })();
+
+    if !res {
+        let _ = fs::remove_file(&tmp_dst);
+    }
+    res
+}
+
+fn looks_like_text(t: &str) -> bool {
+    if t.is_empty() {
+        return false;
+    }
+    let mut bad = 0usize;
+    let mut printable = 0usize;
+    let total = t.chars().count();
+    for ch in t.chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            printable += 1;
+        } else if ch.is_control() {
+            bad += 1;
+        } else {
+            printable += 1;
+        }
+    }
+    (printable as f64 / total as f64) >= 0.7 && (bad as f64 / total as f64) <= 0.1
+}
+
+fn extract_text_from_blob(content: &[u8]) -> Option<String> {
+    let ctrl_re = Regex::new(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]+").unwrap();
+    for &off in &[10usize, 0, 1, 2, 4, 8, 9, 11, 12] {
+        if off >= content.len() {
+            continue;
+        }
+        let mut chunk = &content[off..];
+        if let Some(idx) = chunk.windows(2).position(|w| w == b"\x01\x00") {
+            chunk = &chunk[..idx];
+        }
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            let clean = ctrl_re.replace_all(s, "").trim().to_string();
+            if !clean.is_empty() && looks_like_text(&clean) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn decode_message_payload(raw_bytes: Option<&[u8]>, raw_str: Option<&str>, comp: Option<&[u8]>) -> String {
+    for cand in [comp, raw_bytes].into_iter().flatten() {
+        if cand.len() >= 4 && &cand[..4] == b"\x28\xb5\x2f\xfd" {
+            if let Ok(dec) = zstd::bulk::decompress(cand, 262_144) {
+                let s = String::from_utf8_lossy(&dec).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        if let Some(ext) = extract_text_from_blob(cand) {
+            return ext;
+        }
+        if let Ok(s) = std::str::from_utf8(cand) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && looks_like_text(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    raw_str.unwrap_or("").to_string()
+}
+
+pub fn find_account_dirs(db_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(db_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.join("db_storage").is_dir() {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn collect_db_files(account_dir: &Path) -> BTreeMap<String, PathBuf> {
+    let storage = account_dir.join("db_storage");
+    let mut files = BTreeMap::new();
+    if !storage.is_dir() {
+        return files;
+    }
+    for entry in WalkDir::new(&storage).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let p = entry.path();
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.ends_with(".db") && !fname.ends_with("-wal") && !fname.ends_with("-shm") {
+            if let Ok(rel) = p.strip_prefix(&storage) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                files.insert(rel_str, p.to_path_buf());
+            }
+        }
+    }
+    files
+}
+
+#[derive(Clone)]
+pub struct WeChatDb {
+    pub db_dir: PathBuf,
+    pub wxid: String,
+    pub account_dir: PathBuf,
+    pub workdir: PathBuf,
+    pub key_store: WeChatKeyStore,
+    pub db_files: BTreeMap<String, PathBuf>,
+    pub msg_shards: Vec<String>,
+    open_lock: Arc<Mutex<()>>,
+}
+
+impl WeChatDb {
+    pub fn open(db_dir: PathBuf, key_store: WeChatKeyStore) -> anyhow::Result<Self> {
+        let accounts = find_account_dirs(&db_dir);
+        if accounts.is_empty() {
+            anyhow::bail!("在 {} 下未发现有效账号 db_storage 目录", db_dir.display());
+        }
+        let mut best = accounts[0].clone();
+        let mut best_mtime = 0u128;
+        for acc in &accounts {
+            let mut latest = 0u128;
+            for entry in WalkDir::new(acc.join("db_storage")).into_iter().flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(mt) = meta.modified() {
+                        let ns = mt.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                        latest = latest.max(ns);
+                    }
+                }
+            }
+            if latest >= best_mtime {
+                best_mtime = latest;
+                best = acc.clone();
+            }
+        }
+        let wxid = best
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let workdir = std::env::temp_dir().join("agy_rust_wechat_db").join(&wxid);
+        let _ = fs::create_dir_all(&workdir);
+        let db_files = collect_db_files(&best);
+        let mut msg_shards: Vec<String> = db_files
+            .keys()
+            .filter(|r| r.starts_with("message/message_") && r.ends_with(".db"))
+            .cloned()
+            .collect();
+        if msg_shards.is_empty() {
+            msg_shards = db_files
+                .keys()
+                .filter(|r| r.contains("message") && r.ends_with(".db"))
+                .cloned()
+                .collect();
+        }
+        msg_shards.sort();
+
+        Ok(Self {
+            db_dir,
+            wxid,
+            account_dir: best,
+            workdir,
+            key_store,
+            db_files,
+            msg_shards,
+            open_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn has_working_key(&self) -> bool {
+        let test_rel = ["contact/contact.db", "session/session.db"]
+            .into_iter()
+            .find(|r| self.db_files.contains_key(*r))
+            .map(|s| s.to_string())
+            .or_else(|| self.db_files.keys().next().cloned());
+
+        let Some(rel) = test_rel else {
+            return false;
+        };
+        let Some(src) = self.db_files.get(&rel) else {
+            return false;
+        };
+        if let Some((kb, is_pp)) = self.key_store.get_key_for_db(&rel) {
+            if verify_key_on_db(src, &kb, is_pp) {
+                return true;
+            }
+        }
+        if let Ok(mut f) = File::open(src) {
+            let mut magic = [0u8; 16];
+            if f.read_exact(&mut magic).is_ok() && &magic == SQLITE_MAGIC {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn open_conn(&self, rel: &str) -> Option<Connection> {
+        let norm = rel.replace('\\', "/");
+        let src = self.db_files.get(&norm)?;
+        let _g = self.open_lock.lock().unwrap();
+        let dst = self.workdir.join(norm.replace('/', "__"));
+
+        if let Some((kb, is_pp)) = self.key_store.get_key_for_db(&norm) {
+            let _ = decrypt_db_to_snapshot(src, &dst, &kb, is_pp);
+        } else {
+            let mut is_plain = false;
+            if let Ok(mut f) = File::open(src) {
+                let mut m = [0u8; 16];
+                is_plain = f.read_exact(&mut m).is_ok() && &m == SQLITE_MAGIC;
+            }
+            if is_plain {
+                let _ = decrypt_db_to_snapshot(src, &dst, &[0u8; 32], false);
+            }
+        }
+
+        if dst.exists() {
+            Connection::open_with_flags(&dst, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+        } else {
+            None
+        }
+    }
+
+    pub fn get_self_nickname(&self) -> String {
+        let Some(c) = self.open_conn("contact/contact.db") else {
+            return String::new();
+        };
+        c.query_row(
+            "SELECT nick_name, remark FROM contact WHERE username = ?",
+            [&self.wxid],
+            |r| {
+                let n: Option<String> = r.get(0)?;
+                let rm: Option<String> = r.get(1)?;
+                Ok(n.filter(|s| !s.trim().is_empty())
+                    .or(rm)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string())
+            },
+        )
+        .unwrap_or_default()
+    }
+
+    pub fn get_nickname(&self, username: &str) -> String {
+        let Some(c) = self.open_conn("contact/contact.db") else {
+            return String::new();
+        };
+        for tbl in ["contact", "stranger"] {
+            let sql = format!("SELECT remark, nick_name FROM {} WHERE username = ?", tbl);
+            if let Ok(name) = c.query_row(&sql, [username], |r| {
+                let rm: Option<String> = r.get(0)?;
+                let nk: Option<String> = r.get(1)?;
+                Ok(rm
+                    .filter(|s| !s.trim().is_empty())
+                    .or(nk)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string())
+            }) {
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn get_chatroom_ext_buffer(&self, chatroom_id: &str) -> Option<Vec<u8>> {
+        let c = self.open_conn("contact/contact.db")?;
+        c.query_row(
+            "SELECT ext_buffer FROM chat_room WHERE username = ?",
+            [chatroom_id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .ok()
+    }
+
+    pub fn get_available_groups(&self) -> Vec<ChatItem> {
+        let Some(c) = self.open_conn("contact/contact.db") else {
+            return vec![];
+        };
+        let mut stmt = match c.prepare(
+            "SELECT username, nick_name, remark FROM contact WHERE username LIKE '%@chatroom'",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let nick: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            let remark: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let name = if !remark.trim().is_empty() {
+                remark.trim().to_string()
+            } else if !nick.trim().is_empty() {
+                nick.trim().to_string()
+            } else {
+                id.clone()
+            };
+            Ok(ChatItem {
+                id,
+                name,
+                nickname: nick,
+                remark,
+                member_count: 0,
+                chat_type: "group".to_string(),
+            })
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn get_available_contacts(&self) -> Vec<ChatItem> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(c) = self.open_conn("contact/contact.db") {
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT username, nick_name, remark FROM contact \
+                 WHERE username NOT LIKE '%@chatroom' AND username NOT LIKE 'gh_%' \
+                 AND username NOT IN ('notifymessage', 'weixin', 'fmessage', 'medianote', 'filehelper') \
+                 ORDER BY CASE WHEN remark IS NOT NULL AND remark != '' THEN 0 ELSE 1 END, nick_name ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    ))
+                }) {
+                    for (uid, nick, remark) in rows.flatten() {
+                        if uid.is_empty() || !seen.insert(uid.clone()) {
+                            continue;
+                        }
+                        let disp = if !remark.trim().is_empty() {
+                            remark.trim().to_string()
+                        } else if !nick.trim().is_empty() {
+                            nick.trim().to_string()
+                        } else {
+                            uid.clone()
+                        };
+                        out.push(ChatItem {
+                            id: uid,
+                            name: disp,
+                            nickname: nick,
+                            remark,
+                            member_count: 0,
+                            chat_type: "contact".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn msg_table_for_username(username: &str) -> String {
+        let mut hasher = Md5::new();
+        hasher.update(username.as_bytes());
+        format!("Msg_{}", hex::encode(hasher.finalize()))
+    }
+
+    fn list_msg_tables(c: &Connection) -> Vec<String> {
+        let mut stmt = match c.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    fn row_to_msg(&self, username: &str, r: &Row) -> rusqlite::Result<WeChatMessage> {
+        let get_i64 = |col: &str, def: i64| -> i64 {
+            r.get::<_, Option<i64>>(col).ok().flatten().unwrap_or(def)
+        };
+        let get_f64 = |col: &str, def: f64| -> f64 {
+            r.get::<_, Option<f64>>(col).ok().flatten().unwrap_or(def)
+        };
+        let raw_str = r.get::<_, Option<String>>("message_content").ok().flatten();
+        let raw_bytes = r.get::<_, Option<Vec<u8>>>("message_content").ok().flatten();
+        let comp_bytes = r.get::<_, Option<Vec<u8>>>("compress_content").ok().flatten();
+        let text = decode_message_payload(raw_bytes.as_deref(), raw_str.as_deref(), comp_bytes.as_deref());
+
+        let status = get_i64("status", 0);
+        let origin_source = get_i64("origin_source", 0);
+        let create_time = get_f64("create_time", 0.0);
+        let sort_seq = get_i64("sort_seq", (create_time * 1000.0) as i64);
+        let server_id = r
+            .get::<_, Option<i64>>("server_id")
+            .ok()
+            .flatten()
+            .map(|v| v.to_string())
+            .or_else(|| r.get::<_, Option<String>>("server_id").ok().flatten())
+            .unwrap_or_default();
+
+        let sender_username = if status == 2 || origin_source == 1 {
+            self.wxid.clone()
+        } else if !username.ends_with("@chatroom") {
+            username.to_string()
+        } else {
+            String::new()
+        };
+
+        Ok(WeChatMessage {
+            username: username.to_string(),
+            sender_username,
+            local_id: get_i64("local_id", 0),
+            local_type: get_i64("local_type", 1),
+            content: text.clone(),
+            raw_content: text,
+            create_time,
+            sort_seq,
+            server_id,
+            status,
+            origin_source,
+        })
+    }
+
+    pub fn get_messages(&self, username: &str, limit: usize) -> Vec<WeChatMessage> {
+        if username.is_empty() {
+            return vec![];
+        }
+        let target_tbl = Self::msg_table_for_username(username);
+        let mut out = Vec::new();
+        for shard in &self.msg_shards {
+            let Some(c) = self.open_conn(shard) else {
+                continue;
+            };
+            if !Self::list_msg_tables(&c).iter().any(|t| t == &target_tbl) {
+                continue;
+            }
+            let sql = format!(
+                "SELECT * FROM {} ORDER BY create_time DESC, sort_seq DESC LIMIT ?",
+                target_tbl
+            );
+            if let Ok(mut stmt) = c.prepare(&sql) {
+                if let Ok(rows) = stmt.query_map([limit.max(1) as i64], |r| self.row_to_msg(username, r)) {
+                    let mut batch: Vec<WeChatMessage> = rows.flatten().collect();
+                    batch.reverse();
+                    out.extend(batch);
+                }
+            };
+        }
+        out.sort_by(|a, b| {
+            a.create_time
+                .partial_cmp(&b.create_time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.sort_seq.cmp(&b.sort_seq))
+        });
+        if out.len() > limit {
+            out.drain(0..out.len() - limit);
+        }
+        out
+    }
+
+    pub fn init_watermarks(&self) -> HashMap<String, (f64, i64)> {
+        let mut wm = HashMap::new();
+        for shard in &self.msg_shards {
+            let Some(c) = self.open_conn(shard) else {
+                continue;
+            };
+            for tbl in Self::list_msg_tables(&c) {
+                let sql = format!(
+                    "SELECT create_time, sort_seq FROM {} ORDER BY create_time DESC, sort_seq DESC LIMIT 1",
+                    tbl
+                );
+                let pair = c
+                    .query_row(&sql, [], |r| {
+                        Ok((
+                            r.get::<_, Option<f64>>(0)?.unwrap_or(0.0),
+                            r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        ))
+                    })
+                    .unwrap_or((0.0, 0));
+                wm.insert(tbl, pair);
+            }
+        }
+        wm
+    }
+
+    pub fn scan_new_messages_since(
+        &self,
+        watermarks: &mut HashMap<String, (f64, i64)>,
+    ) -> Vec<WeChatMessage> {
+        let mut hash_to_user: HashMap<String, String> = HashMap::new();
+        if let Some(cc) = self.open_conn("contact/contact.db") {
+            if let Ok(mut stmt) = cc.prepare("SELECT username FROM contact") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for u in rows.flatten() {
+                        hash_to_user.insert(Self::msg_table_for_username(&u), u);
+                    }
+                }
+            }
+        }
+        if let Some(sc) = self.open_conn("session/session.db") {
+            for tbl in ["SessionTable", "session"] {
+                let sql = format!("SELECT username FROM {}", tbl);
+                if let Ok(mut stmt) = sc.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                        for u in rows.flatten() {
+                            hash_to_user.insert(Self::msg_table_for_username(&u), u);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut new_msgs = Vec::new();
+        for shard in &self.msg_shards {
+            let Some(c) = self.open_conn(shard) else {
+                continue;
+            };
+            for tbl in Self::list_msg_tables(&c) {
+                let uname = hash_to_user.get(&tbl).cloned().unwrap_or_else(|| tbl.clone());
+                let (last_ct, last_seq) = watermarks.get(&tbl).copied().unwrap_or((0.0, 0));
+                let sql = format!(
+                    "SELECT * FROM {} WHERE create_time > ?1 OR (create_time = ?1 AND sort_seq > ?2) \
+                     ORDER BY create_time ASC, sort_seq ASC",
+                    tbl
+                );
+                {
+                    if let Ok(mut stmt) = c.prepare(&sql) {
+                        if let Ok(rows) = stmt.query_map(params![last_ct, last_seq], |r| self.row_to_msg(&uname, r)) {
+                            for m in rows.flatten() {
+                                let cur = watermarks.get(&tbl).copied().unwrap_or((0.0, 0));
+                                if m.create_time > cur.0
+                                    || (m.create_time == cur.0 && m.sort_seq > cur.1)
+                                {
+                                    watermarks.insert(tbl.clone(), (m.create_time, m.sort_seq));
+                                }
+                                new_msgs.push(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        new_msgs.sort_by(|a, b| {
+            a.create_time
+                .partial_cmp(&b.create_time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.sort_seq.cmp(&b.sort_seq))
+        });
+        new_msgs
+    }
+}
+
+pub fn spawn_listener<F>(
+    db: WeChatDb,
+    interval_ms: Arc<Mutex<u64>>,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    on_msg: F,
+) -> std::thread::JoinHandle<()>
+where
+    F: Fn(WeChatMessage) + Send + Sync + 'static,
+{
+    std::thread::spawn(move || {
+        let mut watermarks = db.init_watermarks();
+        while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            let msgs = db.scan_new_messages_since(&mut watermarks);
+            for m in msgs {
+                if stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                on_msg(m);
+            }
+            let ms = *interval_ms.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(ms.max(200)));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::{block_padding::NoPadding, BlockEncryptMut};
+    use cbc::Encryptor;
+
+    type Aes256CbcEnc = Encryptor<aes::Aes256>;
+
+    fn encrypt_sqlite_for_test(plain_path: &Path, enc_path: &Path, key: &[u8]) {
+        let mut raw = fs::read(plain_path).unwrap();
+        if raw[20] != RESERVE_SZ as u8 {
+            let tmp_copy = plain_path.with_extension("rsv_tmp");
+            fs::copy(plain_path, &tmp_copy).unwrap();
+            let mut f = fs::OpenOptions::new().write(true).open(&tmp_copy).unwrap();
+            f.seek(SeekFrom::Start(20)).unwrap();
+            f.write_all(&[RESERVE_SZ as u8]).unwrap();
+            drop(f);
+            let vc = Connection::open(&tmp_copy).unwrap();
+            vc.execute_batch("VACUUM;").unwrap();
+            drop(vc);
+            raw = fs::read(&tmp_copy).unwrap();
+            let _ = fs::remove_file(tmp_copy);
+        }
+
+        let salt = b"\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00";
+        let total = raw.len() / PAGE_SZ;
+        let mut out = Vec::with_capacity(raw.len());
+        for pgno in 1..=total {
+            let page = &raw[(pgno - 1) * PAGE_SZ..pgno * PAGE_SZ];
+            let mut iv = [0u8; 16];
+            for (i, b) in iv.iter_mut().enumerate() {
+                *b = ((pgno + i) & 0xFF) as u8;
+            }
+            let enc = Aes256CbcEnc::new_from_slices(&key[..32], &iv).unwrap();
+            let mut buf = if pgno == 1 {
+                page[16..PAGE_SZ - RESERVE_SZ].to_vec()
+            } else {
+                page[..PAGE_SZ - RESERVE_SZ].to_vec()
+            };
+            let len = buf.len();
+            let cipher = enc.encrypt_padded_mut::<NoPadding>(&mut buf, len).unwrap();
+            if pgno == 1 {
+                out.extend_from_slice(salt);
+            }
+            out.extend_from_slice(cipher);
+            out.extend_from_slice(&iv);
+            out.extend_from_slice(&[0xAAu8; 64]);
+        }
+        fs::create_dir_all(enc_path.parent().unwrap()).unwrap();
+        fs::write(enc_path, out).unwrap();
+    }
+
+    #[test]
+    fn test_sqlcipher_decrypt_and_watermark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_root = tmp.path().join("xwechat_files");
+        let acc = db_root.join("wxid_test_rust");
+        let storage = acc.join("db_storage");
+        fs::create_dir_all(storage.join("contact")).unwrap();
+        fs::create_dir_all(storage.join("message")).unwrap();
+
+        let key: Vec<u8> = (1u8..=32u8).collect();
+        let plain_c = tmp.path().join("plain_c.db");
+        {
+            let c = Connection::open(&plain_c).unwrap();
+            c.execute_batch(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE contact (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT);
+                 CREATE TABLE chat_room (username TEXT PRIMARY KEY, ext_buffer BLOB);
+                 INSERT INTO contact VALUES ('wxid_test_rust', 'RustBot', '');
+                 INSERT INTO contact VALUES ('grp@chatroom', 'Rust测试群', '');",
+            )
+            .unwrap();
+        }
+        let enc_c = storage.join("contact").join("contact.db");
+        encrypt_sqlite_for_test(&plain_c, &enc_c, &key);
+        assert!(verify_key_on_db(&enc_c, &key, false));
+
+        let tbl = WeChatDb::msg_table_for_username("grp@chatroom");
+        let plain_m = tmp.path().join("plain_m.db");
+        {
+            let c = Connection::open(&plain_m).unwrap();
+            c.execute_batch(&format!(
+                "PRAGMA page_size = 4096;
+                 CREATE TABLE {} (local_id INTEGER PRIMARY KEY, local_type INTEGER, create_time REAL, message_content TEXT, compress_content BLOB, server_id TEXT, sort_seq INTEGER, status INTEGER, origin_source INTEGER);
+                 INSERT INTO {} VALUES (1, 1, 1700000000, '历史消息', NULL, 's1', 1, 3, 0);",
+                tbl, tbl
+            ))
+            .unwrap();
+        }
+        let enc_m = storage.join("message").join("message_0.db");
+        encrypt_sqlite_for_test(&plain_m, &enc_m, &key);
+
+        let ks = WeChatKeyStore::new(tmp.path().join("keys.json"));
+        let db = WeChatDb::open(db_root, ks.clone()).unwrap();
+        let (ok, _) = ks.import_keys(&hex::encode(&key), Some(&db.db_files));
+        assert!(ok);
+        assert!(db.has_working_key());
+        assert_eq!(db.get_self_nickname(), "RustBot");
+
+        let mut wm = db.init_watermarks();
+        assert!(db.scan_new_messages_since(&mut wm).is_empty());
+
+        {
+            let c = Connection::open(&plain_m).unwrap();
+            c.execute(
+                &format!("INSERT INTO {} VALUES (2, 1, 1700000100, '新消息到来', NULL, 's2', 2, 3, 0)", tbl),
+                [],
+            )
+            .unwrap();
+        }
+        encrypt_sqlite_for_test(&plain_m, &enc_m, &key);
+        let news = db.scan_new_messages_since(&mut wm);
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].content, "新消息到来");
+    }
+}

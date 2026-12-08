@@ -1,13 +1,14 @@
 # 最终交付输出目录 (`release/`)
 
-本目录用于集中存放跨平台编译打包后的最终可交付产物：
+本目录用于集中存放 **Tauri v2 + 纯 Rust** 编译打包后的 6 平台最终可交付产物（零 Python 依赖，统一前缀 `agy-wechat-bridge`）：
 
 - `windows/`
-  - `AntigravityWeChatBridge/`：Windows PyInstaller `onedir` 便携目录（直接运行 `AntigravityWeChatBridge.exe`）
-  - `AntigravityWeChatBridge-windows-x64.zip`：Windows 分发压缩包
+  - `agy-wechat-bridge-windows-x86_64.zip`
+  - `agy-wechat-bridge-windows-arm64.zip`
 - `linux/`
-  - `agy-wechat-bridge/`：Linux PyInstaller `onedir` 便携目录
-  - `AntigravityWeChatBridge-linux-x64.tar.gz`：Linux 通用便携压缩包（Debian 12 glibc 2.36 基线构建）
-  - `agy-wechat-bridge_<version>_amd64.deb`：Debian / Ubuntu 安装包
+  - `agy-wechat-bridge-linux-x86_64.deb`（Debian 12+ / Ubuntu `amd64`）
+  - `agy-wechat-bridge-linux-arm64.deb`（Debian / Ubuntu `arm64`）
+  - `agy-wechat-bridge-linux-x86_64.tar.gz`（通用便携 + 内置 Arch `PKGBUILD` / `.desktop` / `systemd` 服务）
+  - `agy-wechat-bridge-linux-arm64.tar.gz`（通用便携 + 内置 Arch ARM `PKGBUILD` / `.desktop` / `systemd` 服务）
 
-> 二进制构建产物体积较大，默认通过 `.gitignore` 忽略入库；本机可通过 `packaging/build_windows.ps1` 或 `packaging/build_linux.sh` 重新生成，或由 GitHub Actions 自动产出。
+> 二进制构建产物体积经 `.gitignore` 忽略不入库；推送 `main` 会自动更新 GitHub Releases `latest` 预发布直链下载这 6 个裸文件（无嵌套 zip）。

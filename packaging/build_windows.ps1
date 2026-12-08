@@ -1,5 +1,7 @@
 param(
-    [string]$Version = "2.1.0"
+    [ValidateSet("x86_64", "arm64")]
+    [string]$Arch = "x86_64",
+    [string]$Target = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,60 +9,48 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $ScriptDir
 Set-Location $RootDir
 
-$PyExe = Join-Path $RootDir "python\python.exe"
-if (-not (Test-Path $PyExe)) {
-    $PyExe = "python"
+if (-not $Target) {
+    $Target = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 }
 
-Write-Host "[build_windows] Using Python: $PyExe"
-& $PyExe -m PyInstaller --version 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[build_windows] Installing pyinstaller into runtime..."
-    & $PyExe -m pip install "pyinstaller>=6.10.0"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to install PyInstaller"
-    }
+Write-Host "[build_windows] Building React frontend (dist-web/)..."
+npm run build
+if ($LASTEXITCODE -ne 0) { throw "Frontend build failed" }
+
+Write-Host "[build_windows] Compiling Rust Tauri release binary for $Target..."
+$installedTargets = rustup target list --installed
+if (-not ($installedTargets -contains $Target)) {
+    rustup target add $Target
+}
+
+cargo build --manifest-path "src-tauri\Cargo.toml" --release --target $Target
+if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed for $Target" }
+
+$BinSrc = Join-Path $RootDir "src-tauri\target\$Target\release\agy-wechat-bridge.exe"
+if (-not (Test-Path $BinSrc)) {
+    throw "Built binary not found: $BinSrc"
 }
 
 $ReleaseWinDir = Join-Path $RootDir "release\windows"
+$StageRoot = Join-Path $ReleaseWinDir "agy-wechat-bridge-windows-$Arch"
+$AppDir = Join-Path $StageRoot "agy-wechat-bridge"
 New-Item -ItemType Directory -Force -Path $ReleaseWinDir | Out-Null
+if (Test-Path $StageRoot) { Remove-Item -Recurse -Force $StageRoot }
+New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
 
-$DistAppDir = Join-Path $ReleaseWinDir "AntigravityWeChatBridge"
-$WorkDir = Join-Path $RootDir "build\pyinstaller-win"
-if (Test-Path $DistAppDir) { Remove-Item -Recurse -Force $DistAppDir }
-if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
+Copy-Item -Force $BinSrc (Join-Path $AppDir "agy-wechat-bridge.exe")
 
-& $PyExe -m PyInstaller `
-    --noconfirm `
-    --clean `
-    --workpath $WorkDir `
-    --distpath $ReleaseWinDir `
-    (Join-Path $RootDir "packaging\agy-wechat-bridge.spec")
-
-if ($LASTEXITCODE -ne 0) {
-    throw "PyInstaller build failed with exit code $LASTEXITCODE"
-}
-
-# Verify zero live user data leakage into release/windows/
-$ForbiddenPaths = @(
-    "config\config.json",
-    "config\sessions.json",
-    "GEMINI.md",
-    "bridge.log",
-    "data",
-    "memes"
-)
-foreach ($rel in $ForbiddenPaths) {
-    $p1 = Join-Path $DistAppDir $rel
-    $p2 = Join-Path (Join-Path $DistAppDir "_internal") $rel
-    if ((Test-Path $p1) -or (Test-Path $p2)) {
-        throw "Forbidden live file/dir leaked into bundle: $rel"
+# Ensure zero live user data leaked
+$Forbidden = @("config\config.json", "config\sessions.json", "GEMINI.md", "bridge.log", "data", "memes")
+foreach ($rel in $Forbidden) {
+    if (Test-Path (Join-Path $AppDir $rel)) {
+        throw "Forbidden live user artifact leaked into bundle: $rel"
     }
 }
 
-$ZipPath = Join-Path $ReleaseWinDir "AntigravityWeChatBridge-windows-x64.zip"
+$ZipPath = Join-Path $ReleaseWinDir "agy-wechat-bridge-windows-$Arch.zip"
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
-Compress-Archive -Path $DistAppDir -DestinationPath $ZipPath -CompressionLevel Optimal
+Compress-Archive -Path $AppDir -DestinationPath $ZipPath -CompressionLevel Optimal
 
-Write-Host "[build_windows] Success: $DistAppDir"
-Write-Host "[build_windows] Zip Archive: $ZipPath"
+Write-Host "[build_windows] Unpacked dir (for single-layer GH Artifact): $StageRoot"
+Write-Host "[build_windows] Zip Archive (for GH Release / local release): $ZipPath"

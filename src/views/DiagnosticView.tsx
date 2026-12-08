@@ -1,0 +1,189 @@
+import { useEffect, useState } from "react";
+import { Terminal, Send, KeyRound, Search, Sparkles } from "lucide-react";
+import { api, PlatformInfo } from "../api";
+
+export function DiagnosticView() {
+  const [platform, setPlatform] = useState<PlatformInfo | null>(null);
+  const [envLines, setEnvLines] = useState<string[]>(["点击下方按钮开始环境自检..."]);
+  const [sqlKeyInput, setSqlKeyInput] = useState("");
+  const [sendTarget, setSendTarget] = useState("文件传输助手");
+  const [sendContent, setSendContent] = useState("这是一条 Antigravity 微信桥接测试消息");
+  const [memeQuery, setMemeQuery] = useState("");
+  const [memeInfo, setMemeInfo] = useState("未测试");
+  const [emotions, setEmotions] = useState<string[]>([]);
+  const [agyPrompt, setAgyPrompt] = useState("你好！请以极简一句话做个自我介绍。");
+  const [agyOutput, setAgyOutput] = useState("");
+  const [busyAgy, setBusyAgy] = useState(false);
+
+  useEffect(() => {
+    api.getPlatformInfo().then(setPlatform);
+    api.getMemeEmotions().then(setEmotions);
+  }, []);
+
+  const runCheck = async () => {
+    setEnvLines(["正在检测平台、微信进程、SQLCipher 密钥与 AGY CLI..."]);
+    const lines = await api.runEnvCheck();
+    setEnvLines(lines);
+  };
+
+  const handleImportKey = async () => {
+    if (!sqlKeyInput.trim()) return;
+    const res = await api.importSqlcipherKeys(sqlKeyInput);
+    alert(res.message);
+    if (res.ok) {
+      setSqlKeyInput("");
+      runCheck();
+    }
+  };
+
+  const handleExtractKey = async () => {
+    setEnvLines(["正在扫描进程内存 / 调用提权提取 SQLCipher 密钥..."]);
+    const res = await api.extractSqlcipherKeys();
+    alert(res.message);
+    runCheck();
+  };
+
+  const handleSendTest = async () => {
+    const res = await api.testSendWechat(sendTarget.trim(), sendContent.trim());
+    alert(res.ok ? `成功: ${res.message}` : `失败: ${res.message}`);
+  };
+
+  const handleTestMeme = async () => {
+    if (!memeQuery.trim()) return;
+    const res = await api.testMemeQuery(memeQuery.trim());
+    setEmotions(res.emotions);
+    setMemeInfo(res.matched_path ? `匹配成功: ${res.matched_path}` : "未找到匹配的表情图片");
+  };
+
+  const handleTestAgy = async () => {
+    if (!agyPrompt.trim()) return;
+    setBusyAgy(true);
+    setAgyOutput("正在调用 Antigravity CLI，请稍候...");
+    try {
+      const res = await api.testAgyCli(agyPrompt.trim());
+      if (res.success) {
+        setAgyOutput(
+          `【调用成功 - 耗时 ${res.duration.toFixed(2)}s】\nConversation ID: ${res.conversation_id}\n\n${res.response}`
+        );
+      } else {
+        setAgyOutput(`【调用失败 - 耗时 ${res.duration.toFixed(2)}s】\n${res.error}`);
+      }
+    } finally {
+      setBusyAgy(false);
+    }
+  };
+
+  const sendCardTitle =
+    platform?.os_name === "linux"
+      ? `测试真实发送 (Linux ${platform.display_server.toUpperCase()})`
+      : "测试真实发送 (Windows 原生桌面)";
+
+  return (
+    <div className="flex flex-col gap-5 h-full view-fade-enter">
+      <div>
+        <div className="text-[12px] uppercase tracking-[0.14em] text-[#7c9cc4] font-medium">
+          DIAGNOSTICS
+        </div>
+        <h1 className="text-2xl font-semibold text-white mt-0.5">系统诊断与自检测试</h1>
+        <p className="text-sm text-[#7c9cc4] mt-1">
+          检测操作系统与显示协议、管理 SQLCipher 数据库密钥、测试微信发送及 AGY CLI 连通性
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1 min-h-0">
+        <div className="flex flex-col gap-4 overflow-y-auto pr-1">
+          <div className="glass-panel p-5 flex flex-col gap-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-white">跨平台底座自检与密钥管理</h2>
+              <button onClick={runCheck} className="btn-glass px-3.5 py-1.5 text-xs">
+                运行环境自检
+              </button>
+            </div>
+            <div className="text-xs text-[#7c9cc4] whitespace-pre-wrap leading-relaxed bg-[#060a13]/60 rounded-xl p-3 border border-white/10">
+              {envLines.join("\n")}
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={sqlKeyInput}
+                onChange={(e) => setSqlKeyInput(e.target.value)}
+                placeholder="粘贴 SQLCipher 密钥 (64/96位 hex 或 JSON)..."
+                className="glass-input flex-1 px-3 py-1.5 text-xs"
+              />
+              <button onClick={handleImportKey} className="btn-glass px-3 py-1.5 text-xs flex items-center gap-1">
+                <KeyRound className="w-3.5 h-3.5" />
+                导入
+              </button>
+              <button onClick={handleExtractKey} className="btn-glass px-3 py-1.5 text-xs">
+                自动提取
+              </button>
+            </div>
+          </div>
+
+          <div className="glass-panel p-5 flex flex-col gap-3">
+            <h2 className="text-sm font-semibold text-white">{sendCardTitle}</h2>
+            <input
+              value={sendTarget}
+              onChange={(e) => setSendTarget(e.target.value)}
+              placeholder="聊天对象（如 文件传输助手）"
+              className="glass-input px-3.5 py-2 text-xs"
+            />
+            <input
+              value={sendContent}
+              onChange={(e) => setSendContent(e.target.value)}
+              placeholder="测试发送内容"
+              className="glass-input px-3.5 py-2 text-xs"
+            />
+            <button onClick={handleSendTest} className="btn-glass px-4 py-2 text-xs flex items-center justify-center gap-1.5">
+              <Send className="w-3.5 h-3.5" />
+              发送测试消息
+            </button>
+          </div>
+
+          <div className="glass-panel p-5 flex flex-col gap-2.5">
+            <h2 className="text-sm font-semibold text-white">表情包关键词匹配测试</h2>
+            <div className="flex gap-2">
+              <input
+                value={memeQuery}
+                onChange={(e) => setMemeQuery(e.target.value)}
+                placeholder="输入情绪关键词（如 开心 / 狗头）"
+                className="glass-input flex-1 px-3.5 py-2 text-xs"
+              />
+              <button onClick={handleTestMeme} className="btn-glass px-3.5 py-2 text-xs flex items-center gap-1">
+                <Search className="w-3.5 h-3.5" />
+                匹配
+              </button>
+            </div>
+            <div className="text-xs text-[#7c9cc4]">{memeInfo}</div>
+            <div className="text-[11px] text-[#7c9cc4]/80">
+              已识别情绪 ({emotions.length}): {emotions.join("、") || "无"}
+            </div>
+          </div>
+        </div>
+
+        <div className="glass-panel p-5 flex flex-col gap-3 min-h-0">
+          <div className="flex items-center gap-2">
+            <Terminal className="w-4 h-4 text-[#e4b863]" />
+            <h2 className="text-sm font-semibold text-white">Antigravity (AGY) 独立执行测试</h2>
+          </div>
+          <textarea
+            value={agyPrompt}
+            onChange={(e) => setAgyPrompt(e.target.value)}
+            rows={4}
+            className="glass-input p-3 text-sm resize-none"
+          />
+          <button
+            onClick={handleTestAgy}
+            disabled={busyAgy}
+            className="btn-champagne h-[38px] text-sm flex items-center justify-center gap-2"
+          >
+            <Sparkles className="w-4 h-4" />
+            {busyAgy ? "执行中..." : "运行 AGY 测试"}
+          </button>
+          <pre className="flex-1 overflow-y-auto rounded-2xl bg-[#060a13]/85 border border-white/10 p-4 font-mono text-xs text-blue-100 whitespace-pre-wrap">
+            {agyOutput || "输出响应结果将显示在这里..."}
+          </pre>
+        </div>
+      </div>
+    </div>
+  );
+}

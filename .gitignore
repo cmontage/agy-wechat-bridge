@@ -1,29 +1,13 @@
-# Byte-compiled / optimized / DLL files
+# Byte-compiled / distribution / build artifacts
 __pycache__/
 *.py[cod]
-*$py.class
-
-# C extensions
-*.so
-
-# Distribution / build intermediates
-.Python
-build/
+node_modules/
 dist/
-develop-eggs/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
-MANIFEST
+dist-web/
+*.tsbuildinfo
+build/
+src-tauri/target/
+target/
 
 # Release deliverables (keep directory README tracked only)
 release/*
@@ -34,7 +18,6 @@ runtime/
 python/
 venv/
 env/
-ENV/
 .venv/
 
 # Generated logs & runtime artifacts

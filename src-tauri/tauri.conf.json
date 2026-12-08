@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Antigravity WeChat Bridge",
+  "mainBinaryName": "agy-wechat-bridge",
+  "version": "2.1.0",
+  "identifier": "com.cmontage.agy-wechat-bridge",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist-web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Antigravity WeChat Bridge",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 940,
+        "minHeight": 600,
+        "resizable": true,
+        "backgroundColor": "#060a13",
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": false,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ]
+  }
+}

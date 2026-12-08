@@ -1,0 +1,12 @@
+pub mod agy_driver;
+pub mod cognitive_engine;
+pub mod config_manager;
+pub mod coordinator;
+pub mod diary;
+pub mod platform_detect;
+pub mod prompt_assembler;
+pub mod quote_card;
+pub mod rule_engine;
+pub mod runtime_paths;
+pub mod session_manager;
+pub mod tag_manager;

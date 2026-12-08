@@ -254,17 +254,28 @@ impl BridgeCoordinator {
             }
         });
 
-        let model = self.config_mgr.get_str("agy", "model", "");
-        let effort = self.config_mgr.get_str("agy", "effort", "");
-        let skip_perm = self.config_mgr.get_bool("agy", "skip_permissions", true);
-        let extra = self.config_mgr.get_str("agy", "extra_args", "");
-        self.agy_driver.prewarm(
-            None,
-            if model.is_empty() { None } else { Some(&model) },
-            if effort.is_empty() { None } else { Some(&effort) },
-            skip_perm,
-            if extra.is_empty() { None } else { Some(&extra) },
-        );
+        let is_mock = *self.agy_driver.mock_mode.lock().unwrap();
+        if !is_mock {
+            let (cli_ok, cli_msg) = self.agy_driver.check_cli_available();
+            if !cli_ok {
+                self.log(&format!(
+                    "⚠️ {}（微信消息监听已启动，但 AI 自动回复将无法生效）",
+                    cli_msg
+                ));
+            } else {
+                let model = self.config_mgr.get_str("agy", "model", "");
+                let effort = self.config_mgr.get_str("agy", "effort", "");
+                let skip_perm = self.config_mgr.get_bool("agy", "skip_permissions", true);
+                let extra = self.config_mgr.get_str("agy", "extra_args", "");
+                self.agy_driver.prewarm(
+                    None,
+                    if model.is_empty() { None } else { Some(&model) },
+                    if effort.is_empty() { None } else { Some(&effort) },
+                    skip_perm,
+                    if extra.is_empty() { None } else { Some(&extra) },
+                );
+            }
+        }
 
         self.emit_status();
         self.log("桥接服务已全面启动！");

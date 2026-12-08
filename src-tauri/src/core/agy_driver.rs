@@ -257,6 +257,41 @@ pub fn resolve_cli_executable(configured: &str) -> String {
     name.to_string()
 }
 
+fn is_explicit_cli_path(configured: &str) -> bool {
+    let raw = configured.trim();
+    let name = if raw.is_empty() { "agy" } else { raw };
+    name.contains('/') || name.contains('\\')
+}
+
+fn format_cli_not_found_error(configured: &str, resolved: &str) -> String {
+    if is_explicit_cli_path(configured) {
+        format!(
+            "未找到 Antigravity CLI：指定路径 '{}' 不存在，请确认系统已安装 Antigravity CLI 或在「系统诊断」重新配置路径",
+            resolved
+        )
+    } else {
+        format!(
+            "未找到 Antigravity CLI（'{}'），系统可能尚未安装 Antigravity CLI 或未将其加入环境变量 PATH；请先安装 Antigravity CLI，或在「系统诊断」配置 agy 的绝对路径（如 ~/.local/bin/agy）",
+            resolved
+        )
+    }
+}
+
+fn format_cli_permission_denied_error(resolved: &str) -> String {
+    format!(
+        "无法执行 Antigravity CLI（'{}'）：权限不足（缺少可执行权限），请检查文件权限（Linux/macOS 可执行 chmod +x \"{}\"）",
+        resolved, resolved
+    )
+}
+
+pub fn format_cli_spawn_error(configured: &str, resolved: &str, err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => format_cli_not_found_error(configured, resolved),
+        std::io::ErrorKind::PermissionDenied => format_cli_permission_denied_error(resolved),
+        _ => format!("调用 Antigravity CLI（'{}'）异常: {}", resolved, err),
+    }
+}
+
 impl AgyDriver {
     pub fn new(cli_path: &str, timeout_secs: u64) -> Self {
         Self {
@@ -276,6 +311,35 @@ impl AgyDriver {
     pub fn update_settings(&self, cli_path: &str, timeout_secs: u64) {
         *self.cli_path.lock().unwrap() = cli_path.to_string();
         *self.timeout_secs.lock().unwrap() = timeout_secs.max(10);
+    }
+
+    /// Fast, non-spawning check verifying whether the configured Antigravity CLI can be located
+    /// and executed before starting the bridge worker.
+    pub fn check_cli_available(&self) -> (bool, String) {
+        let configured = self.cli_path.lock().unwrap().clone();
+        let resolved = resolve_cli_executable(&configured);
+        let explicit = is_explicit_cli_path(&configured);
+        let resolved_path = std::path::Path::new(&resolved);
+
+        if resolved_path.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if fs::metadata(resolved_path)
+                    .map(|m| m.permissions().mode() & 0o111 == 0)
+                    .unwrap_or(false)
+                {
+                    return (false, format_cli_permission_denied_error(&resolved));
+                }
+            }
+            return (true, resolved);
+        }
+
+        if !explicit && platform_detect::which_exists(&resolved) {
+            return (true, resolved);
+        }
+
+        (false, format_cli_not_found_error(&configured, &resolved))
     }
 
     pub fn test_cli(&self) -> (bool, String) {
@@ -306,14 +370,7 @@ impl AgyDriver {
                     )
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                false,
-                format!(
-                    "未找到可执行文件 '{}'，可在「系统诊断」配置绝对路径（如 ~/.local/bin/agy）",
-                    cli
-                ),
-            ),
-            Err(e) => (false, format!("执行 AGY CLI 异常: {}", e)),
+            Err(e) => (false, format_cli_spawn_error(&configured, &cli, &e)),
         }
     }
 
@@ -677,7 +734,7 @@ impl AgyDriver {
                     response: String::new(),
                     reply: String::new(),
                     conversation_id: conversation_id.unwrap_or("").to_string(),
-                    error: format!("调用异常: {}", e),
+                    error: format_cli_spawn_error(&configured, &cli, &e),
                     duration: t0.elapsed().as_secs_f64(),
                     cot_leaked: false,
                 };
@@ -852,5 +909,78 @@ mod tests {
         fs::write(&fake_cli, b"#!/bin/sh\necho 1.0\n").unwrap();
         let resolved = resolve_cli_executable(&fake_cli.to_string_lossy());
         assert_eq!(resolved, fake_cli.to_string_lossy());
+    }
+
+    #[test]
+    fn test_format_cli_spawn_error_not_found_command_name() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let msg = format_cli_spawn_error("agy", "agy", &err);
+        assert!(msg.contains("未找到 Antigravity CLI"), "msg={}", msg);
+        assert!(msg.contains("agy"), "msg={}", msg);
+        assert!(msg.contains("尚未安装 Antigravity CLI"), "msg={}", msg);
+        assert!(msg.contains("PATH"), "msg={}", msg);
+    }
+
+    #[test]
+    fn test_format_cli_spawn_error_not_found_explicit_path() {
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let msg = format_cli_spawn_error("/opt/custom/agy", "/opt/custom/agy", &err);
+        assert!(msg.contains("指定路径"), "msg={}", msg);
+        assert!(msg.contains("/opt/custom/agy"), "msg={}", msg);
+    }
+
+    #[test]
+    fn test_format_cli_spawn_error_permission_denied() {
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        let msg = format_cli_spawn_error("agy", "/usr/local/bin/agy", &err);
+        assert!(msg.contains("权限不足"), "msg={}", msg);
+        assert!(msg.contains("chmod +x"), "msg={}", msg);
+    }
+
+    #[test]
+    fn test_check_cli_available_and_execute_missing_cli() {
+        let drv = AgyDriver::new("__nonexistent_agy_cli_test_9999__", 15);
+        let (ok, msg) = drv.check_cli_available();
+        assert!(!ok);
+        assert!(msg.contains("未找到 Antigravity CLI"), "msg={}", msg);
+        assert!(msg.contains("尚未安装 Antigravity CLI"), "msg={}", msg);
+
+        let res = drv.execute_prompt("hi", None, None, None, None, true, None);
+        assert!(!res.success);
+        assert!(res.error.contains("未找到 Antigravity CLI"), "error={}", res.error);
+        assert!(!res.error.contains("os error 2"), "error={}", res.error);
+    }
+
+    #[test]
+    fn test_check_cli_available_explicit_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_cli = tmp.path().join("agy-custom-bin");
+        fs::write(&fake_cli, b"#!/bin/sh\necho 1.0\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_cli).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&fake_cli, perms).unwrap();
+
+            let drv = AgyDriver::new(&fake_cli.to_string_lossy(), 15);
+            let (ok, msg) = drv.check_cli_available();
+            assert!(!ok);
+            assert!(msg.contains("权限不足"), "msg={}", msg);
+
+            let mut perms = fs::metadata(&fake_cli).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_cli, perms).unwrap();
+            let (ok2, _) = drv.check_cli_available();
+            assert!(ok2);
+        }
+
+        #[cfg(not(unix))]
+        {
+            let drv = AgyDriver::new(&fake_cli.to_string_lossy(), 15);
+            let (ok, _) = drv.check_cli_available();
+            assert!(ok);
+        }
     }
 }

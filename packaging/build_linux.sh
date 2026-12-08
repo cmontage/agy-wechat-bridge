@@ -35,7 +35,7 @@ echo "[build_linux] Building frontend (dist-web/)..."
 npm run build
 
 echo "[build_linux] Compiling Rust Tauri release binary for ${RUST_TARGET}..."
-cargo build --manifest-path "src-tauri/Cargo.toml" --release --target "${RUST_TARGET}"
+cargo build --manifest-path "src-tauri/Cargo.toml" --release --features custom-protocol --target "${RUST_TARGET}"
 
 BIN_SRC="${ROOT_DIR}/src-tauri/target/${RUST_TARGET}/release/agy-wechat-bridge"
 if [[ ! -f "${BIN_SRC}" ]]; then

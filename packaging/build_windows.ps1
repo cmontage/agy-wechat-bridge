@@ -23,7 +23,7 @@ if (-not ($installedTargets -contains $Target)) {
     rustup target add $Target
 }
 
-cargo build --manifest-path "src-tauri\Cargo.toml" --release --target $Target
+cargo build --manifest-path "src-tauri\Cargo.toml" --release --features custom-protocol --target $Target
 if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed for $Target" }
 
 $BinSrc = Join-Path $RootDir "src-tauri\target\$Target\release\agy-wechat-bridge.exe"

@@ -159,3 +159,29 @@ export const api = {
     invoke<ActionResult>("import_sqlcipher_keys", { rawText }),
   extractSqlcipherKeys: () => invoke<ActionResult>("extract_sqlcipher_keys"),
 };
+
+export async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback for WebKitGTK / non-secure contexts
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}

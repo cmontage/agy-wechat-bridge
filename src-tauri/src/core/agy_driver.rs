@@ -1,10 +1,12 @@
-use crate::core::runtime_paths;
+use crate::core::{platform_detect, runtime_paths};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -186,6 +188,75 @@ pub struct AgyDriver {
     pub mock_mode: Arc<Mutex<bool>>,
 }
 
+pub fn resolve_cli_executable(configured: &str) -> String {
+    let raw = configured.trim();
+    let name = if raw.is_empty() { "agy" } else { raw };
+    let expanded = runtime_paths::expand_user_path(name);
+    if expanded.is_file() {
+        return expanded.to_string_lossy().to_string();
+    }
+    if name.contains('/') || name.contains('\\') {
+        return expanded.to_string_lossy().to_string();
+    }
+    if platform_detect::which_exists(name) {
+        return name.to_string();
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        search_dirs.push(home.join(".local").join("bin"));
+        search_dirs.push(home.join(".antigravity").join("bin"));
+        search_dirs.push(home.join(".npm-global").join("bin"));
+        search_dirs.push(home.join(".volta").join("bin"));
+        search_dirs.push(home.join(".bun").join("bin"));
+        search_dirs.push(home.join(".cargo").join("bin"));
+        search_dirs.push(home.join(".asdf").join("shims"));
+        search_dirs.push(home.join(".local").join("share").join("pnpm"));
+
+        let nvm_dir = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = fs::read_dir(&nvm_dir) {
+            let mut vers: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            vers.sort();
+            vers.reverse();
+            search_dirs.extend(vers);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+        search_dirs.push(PathBuf::from("/usr/bin"));
+        search_dirs.push(PathBuf::from("/opt/antigravity/bin"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            search_dirs.push(PathBuf::from(&appdata).join("npm"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            search_dirs.push(PathBuf::from(&local_app).join("Programs").join("Antigravity").join("bin"));
+        }
+    }
+
+    let exts: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    for dir in search_dirs {
+        for ext in exts {
+            let cand = dir.join(format!("{}{}", name, ext));
+            if cand.is_file() {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+    name.to_string()
+}
+
 impl AgyDriver {
     pub fn new(cli_path: &str, timeout_secs: u64) -> Self {
         Self {
@@ -208,7 +279,8 @@ impl AgyDriver {
     }
 
     pub fn test_cli(&self) -> (bool, String) {
-        let cli = self.cli_path.lock().unwrap().clone();
+        let configured = self.cli_path.lock().unwrap().clone();
+        let cli = resolve_cli_executable(&configured);
         let mut cmd = Command::new(&cli);
         cmd.arg("--version")
             .current_dir(runtime_paths::get_data_dir())
@@ -221,7 +293,7 @@ impl AgyDriver {
             Ok(out) => {
                 if out.status.success() {
                     let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    (true, format!("AGY CLI 可用 (版本: {})", ver))
+                    (true, format!("AGY CLI 可用 (版本: {}, 路径: {})", ver, cli))
                 } else {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     (
@@ -237,7 +309,7 @@ impl AgyDriver {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                 false,
                 format!(
-                    "未找到可执行文件 '{}'，请确认已加入系统 PATH 或配置绝对路径",
+                    "未找到可执行文件 '{}'，可在「系统诊断」配置绝对路径（如 ~/.local/bin/agy）",
                     cli
                 ),
             ),
@@ -284,7 +356,8 @@ impl AgyDriver {
         extra_args: Option<&str>,
     ) -> bool {
         st.close();
-        let cli = self.cli_path.lock().unwrap().clone();
+        let configured = self.cli_path.lock().unwrap().clone();
+        let cli = resolve_cli_executable(&configured);
         let mut cmd = Command::new(&cli);
         cmd.args([
             "--input-format",
@@ -553,7 +626,8 @@ impl AgyDriver {
         timeout: u64,
     ) -> AgyResponse {
         let t0 = Instant::now();
-        let cli = self.cli_path.lock().unwrap().clone();
+        let configured = self.cli_path.lock().unwrap().clone();
+        let cli = resolve_cli_executable(&configured);
         let mut cmd = Command::new(&cli);
         cmd.args(["--output-format", "json", "--disable-slash-commands"]);
         if skip_permissions {
@@ -769,5 +843,14 @@ mod tests {
         assert_eq!(strip_leaked_thinking(raw), "兄弟稳住，问题不大。");
         let dup = "今晚吃火锅还是烧烤？今晚吃火锅还是烧烤？";
         assert_eq!(strip_leaked_thinking(dup), "今晚吃火锅还是烧烤？");
+    }
+
+    #[test]
+    fn test_resolve_cli_executable_with_explicit_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_cli = tmp.path().join("agy-custom-bin");
+        fs::write(&fake_cli, b"#!/bin/sh\necho 1.0\n").unwrap();
+        let resolved = resolve_cli_executable(&fake_cli.to_string_lossy());
+        assert_eq!(resolved, fake_cli.to_string_lossy());
     }
 }

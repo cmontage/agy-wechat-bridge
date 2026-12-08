@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
-import { Terminal, Send, KeyRound, Search, Sparkles } from "lucide-react";
-import { api, PlatformInfo } from "../api";
+import { Terminal, Send, KeyRound, Search, Sparkles, Copy, Check } from "lucide-react";
+import { api, PlatformInfo, copyTextSafe } from "../api";
 
 export function DiagnosticView() {
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [envLines, setEnvLines] = useState<string[]>(["点击下方按钮开始环境自检..."]);
   const [wechatDbDir, setWechatDbDir] = useState("");
+  const [agyCliPath, setAgyCliPath] = useState("agy");
+  const [copiedEnv, setCopiedEnv] = useState(false);
+  const [copiedAgy, setCopiedAgy] = useState(false);
   const [sqlKeyInput, setSqlKeyInput] = useState("");
   const [sendTarget, setSendTarget] = useState("文件传输助手");
   const [sendContent, setSendContent] = useState("这是一条 Antigravity 微信桥接测试消息");
@@ -24,6 +27,10 @@ export function DiagnosticView() {
       if (typeof dbDir === "string") {
         setWechatDbDir(dbDir);
       }
+      const cli = cfg?.agy?.cli_path;
+      if (typeof cli === "string" && cli.trim()) {
+        setAgyCliPath(cli);
+      }
     });
   }, []);
 
@@ -39,6 +46,33 @@ export function DiagnosticView() {
       runCheck();
     } else {
       alert(res.message);
+    }
+  };
+
+  const handleSaveCliPath = async () => {
+    const val = agyCliPath.trim() || "agy";
+    setAgyCliPath(val);
+    const res = await api.setConfigValue("agy", "cli_path", val);
+    if (res.ok) {
+      runCheck();
+    } else {
+      alert(res.message);
+    }
+  };
+
+  const handleCopyEnv = async () => {
+    const ok = await copyTextSafe(envLines.join("\n"));
+    if (ok) {
+      setCopiedEnv(true);
+      setTimeout(() => setCopiedEnv(false), 1800);
+    }
+  };
+
+  const handleCopyAgy = async () => {
+    const ok = await copyTextSafe(agyOutput);
+    if (ok) {
+      setCopiedAgy(true);
+      setTimeout(() => setCopiedAgy(false), 1800);
     }
   };
 
@@ -109,13 +143,32 @@ export function DiagnosticView() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1 min-h-0">
         <div className="flex flex-col gap-4 overflow-y-auto pr-1">
           <div className="glass-panel p-5 flex flex-col gap-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white">跨平台底座自检与密钥管理</h2>
-              <button onClick={runCheck} className="btn-glass px-3.5 py-1.5 text-xs">
-                运行环境自检
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={handleCopyEnv}
+                  className="btn-glass px-3 py-1.5 text-xs flex items-center gap-1"
+                  title="复制自检输出"
+                >
+                  {copiedEnv ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      已复制
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      复制自检
+                    </>
+                  )}
+                </button>
+                <button onClick={runCheck} className="btn-glass px-3.5 py-1.5 text-xs">
+                  运行环境自检
+                </button>
+              </div>
             </div>
-            <div className="text-xs text-[#7c9cc4] whitespace-pre-wrap leading-relaxed bg-[#060a13]/60 rounded-xl p-3 border border-white/10">
+            <div className="text-xs text-[#7c9cc4] whitespace-pre-wrap leading-relaxed bg-[#060a13]/60 rounded-xl p-3 border border-white/10 select-text cursor-text">
               {envLines.join("\n")}
             </div>
             <div className="flex gap-2">
@@ -127,6 +180,17 @@ export function DiagnosticView() {
               />
               <button onClick={handleSaveDbDir} className="btn-glass px-3 py-1.5 text-xs">
                 保存目录
+              </button>
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={agyCliPath}
+                onChange={(e) => setAgyCliPath(e.target.value)}
+                placeholder="AGY CLI 路径 (如 agy 或 ~/.local/bin/agy)..."
+                className="glass-input flex-1 px-3 py-1.5 text-xs"
+              />
+              <button onClick={handleSaveCliPath} className="btn-glass px-3 py-1.5 text-xs">
+                保存 CLI
               </button>
             </div>
             <div className="flex gap-2">
@@ -188,9 +252,29 @@ export function DiagnosticView() {
         </div>
 
         <div className="glass-panel p-5 flex flex-col gap-3 min-h-0">
-          <div className="flex items-center gap-2">
-            <Terminal className="w-4 h-4 text-[#e4b863]" />
-            <h2 className="text-sm font-semibold text-white">Antigravity (AGY) 独立执行测试</h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-[#e4b863]" />
+              <h2 className="text-sm font-semibold text-white">Antigravity (AGY) 独立执行测试</h2>
+            </div>
+            <button
+              onClick={handleCopyAgy}
+              disabled={!agyOutput}
+              className="btn-glass px-3 py-1 text-xs flex items-center gap-1 disabled:opacity-40"
+              title="复制 AGY 输出结果"
+            >
+              {copiedAgy ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  已复制
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  复制输出
+                </>
+              )}
+            </button>
           </div>
           <textarea
             value={agyPrompt}
@@ -206,7 +290,7 @@ export function DiagnosticView() {
             <Sparkles className="w-4 h-4" />
             {busyAgy ? "执行中..." : "运行 AGY 测试"}
           </button>
-          <pre className="flex-1 overflow-y-auto rounded-2xl bg-[#060a13]/85 border border-white/10 p-4 font-mono text-xs text-blue-100 whitespace-pre-wrap">
+          <pre className="flex-1 overflow-y-auto rounded-2xl bg-[#060a13]/85 border border-white/10 p-4 font-mono text-xs text-blue-100 whitespace-pre-wrap select-text cursor-text">
             {agyOutput || "输出响应结果将显示在这里..."}
           </pre>
         </div>

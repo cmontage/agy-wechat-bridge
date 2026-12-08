@@ -77,6 +77,14 @@ pub fn get_config(state: tauri::State<'_, AppState>) -> Value {
     state.coordinator.config_mgr.get_all()
 }
 
+fn sync_agy_driver_if_needed(coord: &BridgeCoordinator, section: &str) {
+    if section == "agy" {
+        let cli = coord.config_mgr.get_str("agy", "cli_path", "agy");
+        let timeout = coord.config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
+        coord.agy_driver.update_settings(&cli, timeout);
+    }
+}
+
 #[tauri::command]
 pub fn set_config_value(
     state: tauri::State<'_, AppState>,
@@ -85,6 +93,7 @@ pub fn set_config_value(
     value: Value,
 ) -> ActionResult {
     state.coordinator.config_mgr.set_value(&section, &key, value, true);
+    sync_agy_driver_if_needed(&state.coordinator, &section);
     state.coordinator.emit_status();
     ActionResult {
         ok: true,
@@ -99,6 +108,7 @@ pub fn update_config_section(
     values: serde_json::Map<String, Value>,
 ) -> ActionResult {
     state.coordinator.config_mgr.update_section(&section, values, true);
+    sync_agy_driver_if_needed(&state.coordinator, &section);
     state.coordinator.meme_mgr.reload();
     state.coordinator.emit_status();
     ActionResult {

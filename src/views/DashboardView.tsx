@@ -1,5 +1,6 @@
-import { Play, Square, Activity, MessageSquare, CheckCircle2, ShieldAlert } from "lucide-react";
-import { api, BridgeStatus, MessageLogItem } from "../api";
+import { useState } from "react";
+import { Play, Square, Activity, MessageSquare, CheckCircle2, ShieldAlert, Copy, Check } from "lucide-react";
+import { api, BridgeStatus, MessageLogItem, copyTextSafe } from "../api";
 
 interface Props {
   status: BridgeStatus;
@@ -9,6 +10,15 @@ interface Props {
 }
 
 export function DashboardView({ status, logs, messages, onRefresh }: Props) {
+  const [copiedLogs, setCopiedLogs] = useState(false);
+
+  const handleCopyLogs = async () => {
+    const ok = await copyTextSafe(logs.join("\n"));
+    if (ok) {
+      setCopiedLogs(true);
+      setTimeout(() => setCopiedLogs(false), 1800);
+    }
+  };
   const toggleBridge = async () => {
     if (status.is_running) {
       await api.stopBridge();
@@ -111,7 +121,7 @@ export function DashboardView({ status, logs, messages, onRefresh }: Props) {
             <h2 className="text-sm font-semibold text-white">最近消息流</h2>
             <span className="text-xs text-[#7c9cc4]">{messages.length} 条</span>
           </div>
-          <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+          <div className="flex-1 overflow-y-auto space-y-2 pr-1 select-text cursor-text">
             {messages.length === 0 ? (
               <div className="text-sm text-[#7c9cc4] py-8 text-center">暂无收发记录</div>
             ) : (
@@ -140,9 +150,29 @@ export function DashboardView({ status, logs, messages, onRefresh }: Props) {
         <div className="glass-panel p-5 flex flex-col min-h-0">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-semibold text-white">实时诊断日志</h2>
-            <span className="text-xs text-[#7c9cc4]">bridge.log</span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-[#7c9cc4]">bridge.log</span>
+              <button
+                onClick={handleCopyLogs}
+                disabled={logs.length === 0}
+                className="btn-glass px-2.5 py-1 text-[11px] flex items-center gap-1 disabled:opacity-40"
+                title="复制全部诊断日志"
+              >
+                {copiedLogs ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    已复制
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    复制日志
+                  </>
+                )}
+              </button>
+            </div>
           </div>
-          <div className="flex-1 overflow-y-auto rounded-2xl bg-[#060a13]/85 border border-white/10 p-3.5 font-mono text-xs text-blue-100/90 space-y-1">
+          <div className="flex-1 overflow-y-auto rounded-2xl bg-[#060a13]/85 border border-white/10 p-3.5 font-mono text-xs text-blue-100/90 space-y-1 select-text cursor-text">
             {logs.length === 0 ? (
               <div className="text-[#7c9cc4]">等待日志输出...</div>
             ) : (

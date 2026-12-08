@@ -1,13 +1,14 @@
 use crate::core::runtime_paths;
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use cbc::Decryptor;
+use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use pbkdf2::pbkdf2_hmac;
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 type Aes256CbcDec = Decryptor<aes::Aes256>;
+type HmacSha512 = Hmac<Sha512>;
 
 pub const PAGE_SZ: usize = 4096;
 pub const RESERVE_SZ: usize = 80;
@@ -234,6 +236,7 @@ impl WeChatKeyStore {
         let mut verified = 0usize;
         if let Some(files) = db_files {
             if !parsed_per_db.is_empty() {
+                let mut upgraded: BTreeMap<String, String> = BTreeMap::new();
                 for (rel, full) in files {
                     let base = Path::new(rel)
                         .file_name()
@@ -243,9 +246,17 @@ impl WeChatKeyStore {
                         if let Ok(kb) = hex::decode(h) {
                             if verify_key_on_db(full, &kb, false) {
                                 verified += 1;
+                            } else if kb.len() == 32 && verify_key_on_db(full, &kb, true) {
+                                if let Some(salt) = read_db_salt(full) {
+                                    upgraded.insert(rel.clone(), hex::encode(derive_sqlcipher4_key(&kb, &salt)));
+                                    verified += 1;
+                                }
                             }
                         }
                     }
+                }
+                for (k, v) in upgraded {
+                    parsed_per_db.insert(k, v);
                 }
             } else if !parsed_master.is_empty() {
                 if let Ok(kb) = hex::decode(&parsed_master) {
@@ -253,6 +264,11 @@ impl WeChatKeyStore {
                         if verify_key_on_db(full, &kb, false) {
                             parsed_per_db.insert(rel.clone(), parsed_master.clone());
                             verified += 1;
+                        } else if kb.len() == 32 && verify_key_on_db(full, &kb, true) {
+                            if let Some(salt) = read_db_salt(full) {
+                                parsed_per_db.insert(rel.clone(), hex::encode(derive_sqlcipher4_key(&kb, &salt)));
+                                verified += 1;
+                            }
                         }
                     }
                 }
@@ -289,6 +305,140 @@ pub fn derive_sqlcipher4_key(passphrase: &[u8], salt: &[u8]) -> [u8; 32] {
     out
 }
 
+pub fn read_db_salt(db_path: &Path) -> Option<[u8; 16]> {
+    let mut f = File::open(db_path).ok()?;
+    let mut salt = [0u8; 16];
+    f.read_exact(&mut salt).ok()?;
+    if &salt == SQLITE_MAGIC {
+        return None;
+    }
+    Some(salt)
+}
+
+pub fn verify_page1_hmac_sha512(aes_key: &[u8], page1: &[u8]) -> bool {
+    if page1.len() != PAGE_SZ || aes_key.len() < 32 {
+        return false;
+    }
+    let mut mac_salt = [0u8; 16];
+    for i in 0..16 {
+        mac_salt[i] = page1[i] ^ 0x3a;
+    }
+    let mut mac_key = [0u8; 32];
+    pbkdf2_hmac::<Sha512>(&aes_key[..32], &mac_salt, 2, &mut mac_key);
+    let Ok(mut mac) = HmacSha512::new_from_slice(&mac_key) else {
+        return false;
+    };
+    mac.update(&page1[16..PAGE_SZ - 64]);
+    mac.update(&1u32.to_le_bytes());
+    mac.verify_slice(&page1[PAGE_SZ - 64..PAGE_SZ]).is_ok()
+}
+
+fn is_valid_sqlite_page1_header(plain1: &[u8]) -> bool {
+    if plain1.len() < PAGE_SZ || &plain1[..16] != SQLITE_MAGIC {
+        return false;
+    }
+    let pgsz = u16::from_be_bytes([plain1[16], plain1[17]]);
+    if pgsz != PAGE_SZ as u16 && pgsz != 1 {
+        return false;
+    }
+    matches!(plain1[18], 1 | 2)
+        && matches!(plain1[19], 1 | 2)
+        && plain1[21] == 64
+        && plain1[22] == 32
+        && plain1[23] == 32
+}
+
+/// Extract potential SQLCipher 4 key candidates from a process memory buffer.
+/// Returns pairs of `(optional_target_rel_db, raw_key_bytes)`.
+pub fn extract_candidates_from_memory_slice(
+    buf: &[u8],
+    db_salts: &[(String, [u8; 16], String)],
+) -> Vec<(Option<String>, Vec<u8>)> {
+    let mut out: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+    let mut seen_general: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_targeted: HashSet<(String, Vec<u8>)> = HashSet::new();
+
+    // 1. Standard x'<64|96 hex>' SQLCipher pragma literals
+    let text_lossy = String::from_utf8_lossy(buf);
+    let hex_re = Regex::new(r"[xX]'([0-9a-fA-F]{64}|[0-9a-fA-F]{96})'").unwrap();
+    for cap in hex_re.captures_iter(&text_lossy) {
+        if let Ok(raw) = hex::decode(&cap[1]) {
+            if (raw.len() == 32 || raw.len() == 48) && seen_general.insert(raw.clone()) {
+                out.push((None, raw));
+            }
+        }
+    }
+
+    // 2. Salt-anchored search per encrypted database:
+    //    (a) ASCII hex salt preceded by 64 hex chars (e.g. concatenated key+salt without x'' quotes)
+    //    (b) Raw 16-byte binary salt in heap/struct near 32-byte key material
+    for (rel, salt_bytes, salt_hex) in db_salts {
+        let salt_ascii = salt_hex.as_bytes();
+        if salt_ascii.len() == 32 && buf.len() >= 96 {
+            let mut pos = 64usize;
+            while pos + 32 <= buf.len() {
+                let win = &buf[pos..pos + 32];
+                if win.eq_ignore_ascii_case(salt_ascii) {
+                    let key_ascii = &buf[pos - 64..pos];
+                    if key_ascii.iter().all(|b| b.is_ascii_hexdigit()) {
+                        if let Ok(mut raw) = hex::decode(key_ascii) {
+                            raw.extend_from_slice(salt_bytes);
+                            if seen_targeted.insert((rel.clone(), raw.clone())) {
+                                out.push((Some(rel.clone()), raw));
+                            }
+                        }
+                    }
+                    pos += 32;
+                } else {
+                    pos += 1;
+                }
+            }
+        }
+
+        let mut pos = 0usize;
+        while pos + 16 <= buf.len() {
+            if let Some(found_rel) = buf[pos..].windows(16).position(|w| w == salt_bytes) {
+                let idx = pos + found_rel;
+                pos = idx + 16;
+                let ws = idx.saturating_sub(128);
+                let we = (idx + 128).min(buf.len());
+                let w = &buf[ws..we];
+                let mut off = 0usize;
+                while off + 32 <= w.len() {
+                    let cand = w[off..off + 32].to_vec();
+                    if cand != [0u8; 32] && seen_targeted.insert((rel.clone(), cand.clone())) {
+                        out.push((Some(rel.clone()), cand));
+                    }
+                    off += 8;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 3. WCDB config marker fallback
+    let marker = b"com.Tencent.WCDB.Config.Cipher";
+    let mut pos = 0usize;
+    while let Some(rel_pos) = buf[pos..].windows(marker.len()).position(|w| w == marker) {
+        let idx = pos + rel_pos;
+        pos = idx + marker.len();
+        let ws = idx.saturating_sub(512);
+        let we = (idx + 1024).min(buf.len());
+        let w = &buf[ws..we];
+        let mut off = 0usize;
+        while off + 32 <= w.len() {
+            let cand = w[off..off + 32].to_vec();
+            if cand != [0u8; 32] && seen_general.insert(cand.clone()) {
+                out.push((None, cand));
+            }
+            off += 8;
+        }
+    }
+
+    out
+}
+
 pub fn decrypt_page(
     key_material: &[u8],
     page: &[u8],
@@ -312,19 +462,10 @@ pub fn decrypt_page(
     let mut out = vec![0u8; PAGE_SZ];
     if pgno == 1 {
         let mut body = page[16..PAGE_SZ - RESERVE_SZ].to_vec();
-        // Page encrypted body is exact multiple of 16 bytes (4000 bytes), no PKCS7 padding
-        for chunk in body.chunks_exact_mut(16) {
-            // decrypt block-by-block with chaining via cbc crate decrypt_padded_mut::<NoPadding>
-            let _ = chunk;
-        }
         let plain_slice = dec
             .decrypt_padded_mut::<aes::cipher::block_padding::NoPadding>(&mut body)
             .map_err(|e| anyhow::anyhow!("CBC decrypt error: {:?}", e))?;
-        if key_material.len() == 48 && !is_passphrase {
-            out[..16].copy_from_slice(&page[..16]);
-        } else {
-            out[..16].copy_from_slice(SQLITE_MAGIC);
-        }
+        out[..16].copy_from_slice(SQLITE_MAGIC);
         out[16..PAGE_SZ - RESERVE_SZ].copy_from_slice(plain_slice);
     } else {
         let mut body = page[..PAGE_SZ - RESERVE_SZ].to_vec();
@@ -349,14 +490,19 @@ pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool
         return true;
     }
     let salt = &page1[..16];
+    if !is_passphrase && key_material.len() == 48 && &key_material[32..48] != salt {
+        return false;
+    }
+    let aes_key: Vec<u8> = if is_passphrase || (key_material.len() != 32 && key_material.len() != 48) {
+        derive_sqlcipher4_key(key_material, salt).to_vec()
+    } else {
+        key_material[..32].to_vec()
+    };
+    if !verify_page1_hmac_sha512(&aes_key, &page1) {
+        return false;
+    }
     match decrypt_page(key_material, &page1, 1, is_passphrase, salt) {
-        Ok(plain1) => {
-            if &plain1[..16] != SQLITE_MAGIC {
-                return false;
-            }
-            let pgsz = u16::from_be_bytes([plain1[16], plain1[17]]);
-            pgsz == PAGE_SZ as u16 || pgsz == 1
-        }
+        Ok(plain1) => is_valid_sqlite_page1_header(&plain1),
         Err(_) => false,
     }
 }
@@ -1154,6 +1300,13 @@ mod tests {
         }
 
         let salt = b"\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00";
+        let mut mac_salt = [0u8; 16];
+        for i in 0..16 {
+            mac_salt[i] = salt[i] ^ 0x3a;
+        }
+        let mut mac_key = [0u8; 32];
+        pbkdf2_hmac::<Sha512>(&key[..32], &mac_salt, 2, &mut mac_key);
+
         let total = raw.len() / PAGE_SZ;
         let mut out = Vec::with_capacity(raw.len());
         for pgno in 1..=total {
@@ -1175,10 +1328,74 @@ mod tests {
             }
             out.extend_from_slice(cipher);
             out.extend_from_slice(&iv);
-            out.extend_from_slice(&[0xAAu8; 64]);
+            let mut mac = HmacSha512::new_from_slice(&mac_key).unwrap();
+            mac.update(cipher);
+            mac.update(&iv);
+            mac.update(&(pgno as u32).to_le_bytes());
+            out.extend_from_slice(&mac.finalize().into_bytes());
         }
         fs::create_dir_all(enc_path.parent().unwrap()).unwrap();
         fs::write(enc_path, out).unwrap();
+    }
+
+    #[test]
+    fn test_verify_and_decrypt_48_byte_key_plus_salt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plain = tmp.path().join("plain48.db");
+        {
+            let c = Connection::open(&plain).unwrap();
+            c.execute_batch("PRAGMA page_size = 4096; CREATE TABLE t (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let key32: Vec<u8> = (10u8..=41u8).collect();
+        let enc = tmp.path().join("enc48.db");
+        encrypt_sqlite_for_test(&plain, &enc, &key32);
+
+        let salt = read_db_salt(&enc).unwrap();
+        let mut key48 = key32.clone();
+        key48.extend_from_slice(&salt);
+        assert!(verify_key_on_db(&enc, &key48, false));
+
+        let mut wrong_salt_key48 = key32.clone();
+        wrong_salt_key48.extend_from_slice(&[0u8; 16]);
+        assert!(!verify_key_on_db(&enc, &wrong_salt_key48, false));
+
+        let wrong_key48 = vec![0x55u8; 48];
+        assert!(!verify_key_on_db(&enc, &wrong_key48, false));
+
+        let out_snap = tmp.path().join("snap48.db");
+        assert!(decrypt_db_to_snapshot(&enc, &out_snap, &key48, false));
+        let conn = Connection::open(&out_snap).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn test_memory_salt_anchor_extraction() {
+        let key32: Vec<u8> = (0x20u8..=0x3fu8).collect();
+        let salt: [u8; 16] = *b"\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00";
+        let key_hex = hex::encode(&key32);
+        let salt_hex = hex::encode(salt);
+
+        let mut mem = vec![0u8; 512];
+        // Case A: bare 64-hex + 32-salt-hex ASCII string
+        let bare = format!("{}{}", key_hex, salt_hex);
+        mem[32..32 + 96].copy_from_slice(bare.as_bytes());
+        // Case B: binary struct [key32][u64 pad][salt16]
+        mem[240..272].copy_from_slice(&key32);
+        mem[280..296].copy_from_slice(&salt);
+        // Case C: SQLCipher pragma x'<96hex>'
+        let pragma = format!("PRAGMA key = \"x'{}{}'\";", key_hex, salt_hex);
+        mem[350..350 + pragma.len()].copy_from_slice(pragma.as_bytes());
+
+        let salts = vec![("contact/contact.db".to_string(), salt, salt_hex)];
+        let cands = extract_candidates_from_memory_slice(&mem, &salts);
+        let mut expected48 = key32.clone();
+        expected48.extend_from_slice(&salt);
+        assert!(cands.iter().any(|(_, c)| c == &expected48));
+        assert!(cands.iter().any(|(tgt, c)| tgt.as_deref() == Some("contact/contact.db") && c == &key32));
     }
 
     #[test]

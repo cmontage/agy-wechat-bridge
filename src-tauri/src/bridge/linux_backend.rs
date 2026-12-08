@@ -2,7 +2,10 @@ use crate::bridge::db_locator::{
     check_candidate_dir, collect_linux_candidate_dirs, extract_db_root_from_fd_path,
     resolve_override_dir, shallow_scan_for_xwechat_files, DbDirResolution,
 };
-use crate::bridge::sqlcipher::{collect_db_files, find_account_dirs, verify_key_on_db, WeChatKeyStore};
+use crate::bridge::sqlcipher::{
+    collect_db_files, derive_sqlcipher4_key, extract_candidates_from_memory_slice, find_account_dirs,
+    read_db_salt, verify_key_on_db, WeChatKeyStore,
+};
 use crate::core::platform_detect::{detect_platform, which_exists};
 use crate::core::runtime_paths;
 use regex::Regex;
@@ -136,6 +139,31 @@ pub fn find_linux_wechat_pids() -> Vec<u32> {
     pids
 }
 
+fn prioritize_wechat_pids(pids: Vec<u32>) -> Vec<u32> {
+    let mut with_db = Vec::new();
+    let mut others = Vec::new();
+    for pid in pids {
+        let mut holds_db = false;
+        if let Ok(entries) = fs::read_dir(format!("/proc/{}/fd", pid)) {
+            for e in entries.flatten() {
+                if let Ok(target) = fs::read_link(e.path()) {
+                    if extract_db_root_from_fd_path(&target).is_some() {
+                        holds_db = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if holds_db {
+            with_db.push(pid);
+        } else {
+            others.push(pid);
+        }
+    }
+    with_db.extend(others);
+    with_db
+}
+
 pub fn scan_process_memory_for_keys(
     pid: u32,
     db_files: &BTreeMap<String, PathBuf>,
@@ -162,7 +190,7 @@ pub fn scan_process_memory_for_keys(
         if let Some((a, b)) = parts[0].split_once('-') {
             if let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
                 let sz = end.saturating_sub(start);
-                if sz > 0 && sz <= 128 * 1024 * 1024 {
+                if sz > 0 && sz <= 256 * 1024 * 1024 {
                     regions.push((start, sz));
                 }
             }
@@ -179,11 +207,17 @@ pub fn scan_process_memory_for_keys(
         }
     };
 
-    let hex_re = Regex::new(r"[xX]'([0-9a-fA-F]{64,96})'").unwrap();
-    let mut candidates: HashSet<Vec<u8>> = HashSet::new();
-    let marker = b"com.Tencent.WCDB.Config.Cipher";
+    let mut db_salts: Vec<(String, [u8; 16], String)> = Vec::new();
+    for (rel, full) in db_files {
+        if let Some(salt) = read_db_salt(full) {
+            db_salts.push((rel.clone(), salt, hex::encode(salt)));
+        }
+    }
 
     for (start, sz) in regions {
+        if found.len() >= db_files.len() {
+            break;
+        }
         if mem_f.seek(SeekFrom::Start(start)).is_err() {
             continue;
         }
@@ -191,34 +225,36 @@ pub fn scan_process_memory_for_keys(
         if mem_f.read_exact(&mut buf).is_err() {
             continue;
         }
-        let text_lossy = String::from_utf8_lossy(&buf);
-        for cap in hex_re.captures_iter(&text_lossy) {
-            if let Ok(raw) = hex::decode(&cap[1]) {
-                if raw.len() == 32 || raw.len() == 48 {
-                    candidates.insert(raw);
+        let candidates = extract_candidates_from_memory_slice(&buf, &db_salts);
+        for (target_rel, cand) in candidates {
+            if let Some(rel) = target_rel {
+                if found.contains_key(&rel) {
+                    continue;
                 }
-            }
-        }
-        let mut pos = 0usize;
-        while let Some(rel) = buf[pos..].windows(marker.len()).position(|w| w == marker) {
-            let idx = pos + rel;
-            pos = idx + marker.len();
-            let ws = idx.saturating_sub(512);
-            let we = (idx + 1024).min(buf.len());
-            let w = &buf[ws..we];
-            let mut off = 0usize;
-            while off + 32 <= w.len() {
-                candidates.insert(w[off..off + 32].to_vec());
-                off += 8;
-            }
-        }
-    }
-
-    for (rel, full) in db_files {
-        for cand in &candidates {
-            if verify_key_on_db(full, cand, false) {
-                found.insert(rel.clone(), hex::encode(cand));
-                break;
+                if let Some(full) = db_files.get(&rel) {
+                    if verify_key_on_db(full, &cand, false) {
+                        found.insert(rel, hex::encode(&cand));
+                    } else if cand.len() == 32 && verify_key_on_db(full, &cand, true) {
+                        if let Some(salt) = read_db_salt(full) {
+                            let derived = derive_sqlcipher4_key(&cand, &salt);
+                            found.insert(rel, hex::encode(derived));
+                        }
+                    }
+                }
+            } else {
+                for (rel, full) in db_files {
+                    if found.contains_key(rel) {
+                        continue;
+                    }
+                    if verify_key_on_db(full, &cand, false) {
+                        found.insert(rel.clone(), hex::encode(&cand));
+                    } else if cand.len() == 32 && verify_key_on_db(full, &cand, true) {
+                        if let Some(salt) = read_db_salt(full) {
+                            let derived = derive_sqlcipher4_key(&cand, &salt);
+                            found.insert(rel.clone(), hex::encode(derived));
+                        }
+                    }
+                }
             }
         }
     }
@@ -245,7 +281,7 @@ pub fn run_privileged_key_extract_cli(out_json_path: &str, db_dir_override: Opti
         return 3;
     };
     let db_files = collect_db_files(acc);
-    let pids = find_linux_wechat_pids();
+    let pids = prioritize_wechat_pids(find_linux_wechat_pids());
     if pids.is_empty() {
         eprintln!("未检测到正在运行的 Linux 微信进程");
         return 4;
@@ -257,6 +293,9 @@ pub fn run_privileged_key_extract_cli(out_json_path: &str, db_dir_override: Opti
         merged.extend(found);
         if err.is_some() {
             last_err = err;
+        }
+        if merged.len() >= db_files.len() {
+            break;
         }
     }
     if merged.is_empty() {
@@ -281,21 +320,26 @@ pub fn ensure_keys_for_db(
     key_store: &WeChatKeyStore,
     db_files: &BTreeMap<String, PathBuf>,
 ) -> (bool, String) {
-    let pids = find_linux_wechat_pids();
+    let pids = prioritize_wechat_pids(find_linux_wechat_pids());
     if pids.is_empty() {
         return (false, "未检测到正在运行的 Linux 微信进程，请先登录微信".to_string());
     }
+    let mut merged = BTreeMap::new();
     let mut last_err = None;
     for pid in pids {
         let (found, err) = scan_process_memory_for_keys(pid, db_files);
-        if !found.is_empty() {
-            let count = found.len();
-            key_store.set_db_keys(found, "", "");
-            return (true, format!("成功自动提取并缓存 {} 个数据库密钥", count));
-        }
+        merged.extend(found);
         if err.is_some() {
             last_err = err;
         }
+        if !merged.is_empty() && merged.len() >= db_files.len() {
+            break;
+        }
+    }
+    if !merged.is_empty() {
+        let count = merged.len();
+        key_store.set_db_keys(merged, "", "");
+        return (true, format!("成功自动提取并缓存 {} 个数据库密钥", count));
     }
     (
         false,
@@ -310,12 +354,9 @@ pub fn extract_keys_via_pkexec(
     db_files: &BTreeMap<String, PathBuf>,
     db_dir: &Path,
 ) -> (bool, String) {
-    for pid in find_linux_wechat_pids() {
-        let (found, _) = scan_process_memory_for_keys(pid, db_files);
-        if !found.is_empty() {
-            key_store.set_db_keys(found.clone(), "", "");
-            return (true, format!("成功提取并缓存 {} 个数据库密钥", found.len()));
-        }
+    let (ok, msg) = ensure_keys_for_db(key_store, db_files);
+    if ok {
+        return (true, msg);
     }
     if !which_exists("pkexec") {
         return (false, "系统未安装 pkexec（polkit），请手动赋权 CAP_SYS_PTRACE 或粘贴导入密钥".to_string());
@@ -465,36 +506,64 @@ pub fn find_x11_wechat_window() -> Option<(String, String, i32, i32)> {
     if !which_exists("xdotool") {
         return None;
     }
-    let mut wid = String::new();
+    let my_pid = std::process::id().to_string();
+    let wx_pids: HashSet<String> = find_linux_wechat_pids()
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect();
+
+    let mut fallback: Option<(String, String, i32, i32)> = None;
+    let mut seen_wids = HashSet::new();
+
     for query in [
         vec!["xdotool", "search", "--onlyvisible", "--class", "wechat"],
+        vec!["xdotool", "search", "--onlyvisible", "--class", "weixin"],
+        vec!["xdotool", "search", "--onlyvisible", "--name", "^微信$"],
         vec!["xdotool", "search", "--onlyvisible", "--name", "微信"],
+        vec!["xdotool", "search", "--onlyvisible", "--name", "WeChat"],
         vec!["xdotool", "search", "--onlyvisible", "--name", "Weixin"],
     ] {
         let (rc, out, _) = run_cmd_capture(&query);
-        if rc == 0 {
-            if let Some(first) = out.lines().map(|l| l.trim()).find(|l| l.chars().all(|c| c.is_ascii_digit()) && !l.is_empty()) {
-                wid = first.to_string();
-                break;
+        if rc != 0 {
+            continue;
+        }
+        for line in out.lines() {
+            let wid = line.trim();
+            if wid.is_empty() || !wid.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if !seen_wids.insert(wid.to_string()) {
+                continue;
+            }
+            let (_, win_pid, _) = run_cmd_capture(&["xdotool", "getwindowpid", wid]);
+            let (_, title, _) = run_cmd_capture(&["xdotool", "getwindowname", wid]);
+            let t_lower = title.to_lowercase();
+            if win_pid.trim() == my_pid
+                || t_lower.contains("antigravity wechat bridge")
+                || t_lower.contains("agy-wechat-bridge")
+            {
+                continue;
+            }
+            let (_, geo, _) = run_cmd_capture(&["xdotool", "getwindowgeometry", "--shell", wid]);
+            let w = Regex::new(r"WIDTH=(\d+)")
+                .ok()
+                .and_then(|r| r.captures(&geo))
+                .and_then(|c| c[1].parse::<i32>().ok())
+                .unwrap_or(0);
+            let h = Regex::new(r"HEIGHT=(\d+)")
+                .ok()
+                .and_then(|r| r.captures(&geo))
+                .and_then(|c| c[1].parse::<i32>().ok())
+                .unwrap_or(0);
+            if wx_pids.contains(win_pid.trim()) || title == "微信" || title == "WeChat" || title == "Weixin" {
+                return Some((wid.to_string(), title, w, h));
+            }
+            if fallback.is_none() && w > 0 && h > 0 {
+                fallback = Some((wid.to_string(), title, w, h));
             }
         }
     }
-    if wid.is_empty() {
-        return None;
-    }
-    let (_, geo, _) = run_cmd_capture(&["xdotool", "getwindowgeometry", "--shell", &wid]);
-    let w = Regex::new(r"WIDTH=(\d+)")
-        .ok()
-        .and_then(|r| r.captures(&geo))
-        .and_then(|c| c[1].parse::<i32>().ok())
-        .unwrap_or(0);
-    let h = Regex::new(r"HEIGHT=(\d+)")
-        .ok()
-        .and_then(|r| r.captures(&geo))
-        .and_then(|c| c[1].parse::<i32>().ok())
-        .unwrap_or(0);
-    let (_, title, _) = run_cmd_capture(&["xdotool", "getwindowname", &wid]);
-    Some((wid, title, w, h))
+    fallback
 }
 
 pub fn is_wechat_logged_out(last_msg_age_secs: f64, is_connected: bool) -> bool {

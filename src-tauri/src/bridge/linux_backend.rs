@@ -1,3 +1,7 @@
+use crate::bridge::db_locator::{
+    check_candidate_dir, collect_linux_candidate_dirs, extract_db_root_from_fd_path,
+    resolve_override_dir, shallow_scan_for_xwechat_files, DbDirResolution,
+};
 use crate::bridge::sqlcipher::{collect_db_files, find_account_dirs, verify_key_on_db, WeChatKeyStore};
 use crate::core::platform_detect::{detect_platform, which_exists};
 use crate::core::runtime_paths;
@@ -15,26 +19,84 @@ use std::time::Duration;
 static INHIBIT_CHILD: once_cell::sync::Lazy<Arc<Mutex<Option<Child>>>> =
     once_cell::sync::Lazy::new(|| Arc::new(Mutex::new(None)));
 
-pub fn auto_detect_db_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        if !xdg.trim().is_empty() {
-            candidates.push(PathBuf::from(xdg).join("xwechat_files"));
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/share/xwechat_files"));
-        candidates.push(home.join("Documents/xwechat_files"));
-        candidates.push(home.join("xwechat_files"));
-        candidates.push(home.join(".var/app/com.tencent.WeChat/data/xwechat_files"));
-        candidates.push(home.join(".var/app/com.tencent.WeChat/Documents/xwechat_files"));
-    }
-    for c in candidates {
-        if c.is_dir() && !find_account_dirs(&c).is_empty() {
-            return Some(c);
+fn detect_db_dir_from_running_pids() -> Option<PathBuf> {
+    for pid in find_linux_wechat_pids() {
+        let Ok(entries) = fs::read_dir(format!("/proc/{}/fd", pid)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if let Some(cand) = extract_db_root_from_fd_path(&target) {
+                if cand.is_dir() && !find_account_dirs(&cand).is_empty() {
+                    return Some(cand);
+                }
+            }
         }
     }
     None
+}
+
+pub fn detect_db_dir_detailed(configured_dir: &str) -> DbDirResolution {
+    let mut res = DbDirResolution::empty();
+
+    // 1. Explicit manual config override or WECHAT_DB_DIR env var
+    let env_dir = env::var("WECHAT_DB_DIR").ok();
+    if let Some((hit, src)) = resolve_override_dir(configured_dir, env_dir.as_deref(), &mut res.checked) {
+        res.path = Some(hit);
+        res.source = src;
+        return res;
+    }
+
+    // 2. Live reverse-lookup from running WeChat process open file descriptors (/proc/<pid>/fd)
+    if let Some(live_dir) = detect_db_dir_from_running_pids() {
+        res.push_checked(&live_dir);
+        res.path = Some(live_dir);
+        res.source = "运行中微信进程 (/proc/<pid>/fd) 实时定位".to_string();
+        return res;
+    }
+
+    // 3. XDG localized Documents (e.g. Debian 13 XFCE 中文 ~/文档) + Debian/Ubuntu/Arch/Flatpak/Snap table
+    if let Some(home) = dirs::home_dir() {
+        let xdg_data = env::var("XDG_DATA_HOME").ok();
+        let xdg_cfg = env::var("XDG_CONFIG_HOME").ok();
+        let user_dirs_path = xdg_cfg
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+            .join("user-dirs.dirs");
+        let user_dirs_content = fs::read_to_string(&user_dirs_path).ok();
+
+        let candidates = collect_linux_candidate_dirs(
+            &home,
+            xdg_data.as_deref(),
+            xdg_cfg.as_deref(),
+            user_dirs_content.as_deref(),
+        );
+        for (cand, src_label) in candidates {
+            if let Some(hit) = check_candidate_dir(&cand, &mut res.checked) {
+                res.path = Some(hit);
+                res.source = src_label.to_string();
+                return res;
+            }
+        }
+
+        // 4. Bounded fallback search under $HOME (depth <= 3, skipping caches/repos)
+        if let Some(fallback) = shallow_scan_for_xwechat_files(&home, 3) {
+            res.push_checked(&fallback);
+            res.path = Some(fallback);
+            res.source = "用户主目录浅层自动搜索".to_string();
+            return res;
+        }
+    }
+
+    res
+}
+
+pub fn auto_detect_db_dir() -> Option<PathBuf> {
+    detect_db_dir_detailed("").path
 }
 
 pub fn find_linux_wechat_pids() -> Vec<u32> {
@@ -63,7 +125,9 @@ pub fn find_linux_wechat_pids() -> Vec<u32> {
         if (comm == "wechat"
             || comm == "weixin"
             || cmdline.contains("/wechat")
-            || cmdline.contains("wechat-universal"))
+            || cmdline.contains("/opt/wechat")
+            || cmdline.contains("wechat-universal")
+            || cmdline.contains("com.tencent.wechat"))
             && !cmdline.contains("agy-wechat-bridge")
         {
             pids.push(pid);
@@ -169,8 +233,9 @@ pub fn scan_process_memory_for_keys(
     }
 }
 
-pub fn run_privileged_key_extract_cli(out_json_path: &str) -> i32 {
-    let Some(db_dir) = auto_detect_db_dir() else {
+pub fn run_privileged_key_extract_cli(out_json_path: &str, db_dir_override: Option<&str>) -> i32 {
+    let res = detect_db_dir_detailed(db_dir_override.unwrap_or(""));
+    let Some(db_dir) = res.path else {
         eprintln!("未找到 Linux 微信 xwechat_files 目录");
         return 2;
     };
@@ -240,7 +305,11 @@ pub fn ensure_keys_for_db(
     )
 }
 
-pub fn extract_keys_via_pkexec(key_store: &WeChatKeyStore, db_files: &BTreeMap<String, PathBuf>) -> (bool, String) {
+pub fn extract_keys_via_pkexec(
+    key_store: &WeChatKeyStore,
+    db_files: &BTreeMap<String, PathBuf>,
+    db_dir: &Path,
+) -> (bool, String) {
     for pid in find_linux_wechat_pids() {
         let (found, _) = scan_process_memory_for_keys(pid, db_files);
         if !found.is_empty() {
@@ -263,6 +332,8 @@ pub fn extract_keys_via_pkexec(key_store: &WeChatKeyStore, db_files: &BTreeMap<S
         .arg(&tmp_out)
         .arg("--data-dir")
         .arg(&data_dir)
+        .arg("--db-dir")
+        .arg(db_dir)
         .output();
 
     let out = match res {
@@ -568,7 +639,13 @@ pub fn send_message(chat_name: &str, text: &str, images: &[String]) -> (bool, St
     (true, String::new())
 }
 
-pub fn diagnose_environment(db_ok: bool, wxid: &str, nickname: &str, db_msg: &str) -> Vec<String> {
+pub fn diagnose_environment(
+    db_ok: bool,
+    wxid: &str,
+    nickname: &str,
+    db_msg: &str,
+    db_res: &DbDirResolution,
+) -> Vec<String> {
     let info = detect_platform();
     let mut lines = vec![format!(
         "✔ 运行平台: {} ({}) | 显示协议: {}",
@@ -576,6 +653,22 @@ pub fn diagnose_environment(db_ok: bool, wxid: &str, nickname: &str, db_msg: &st
         info.arch,
         info.display_server.to_uppercase()
     )];
+    if let Some(ref p) = db_res.path {
+        lines.push(format!("✔ 微信数据目录: {} ({})", p.display(), db_res.source));
+    } else {
+        let preview = db_res
+            .checked
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "✘ 微信数据目录: 未定位到 xwechat_files（已排查 {} 处，如: {}）",
+            db_res.checked.len(),
+            preview
+        ));
+    }
     let pids = find_linux_wechat_pids();
     if pids.is_empty() {
         lines.push("✘ Linux 微信进程: 未运行 (请先启动原生 Linux 微信 4.x)".to_string());

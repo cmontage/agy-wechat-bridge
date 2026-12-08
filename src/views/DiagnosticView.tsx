@@ -5,6 +5,7 @@ import { api, PlatformInfo } from "../api";
 export function DiagnosticView() {
   const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [envLines, setEnvLines] = useState<string[]>(["点击下方按钮开始环境自检..."]);
+  const [wechatDbDir, setWechatDbDir] = useState("");
   const [sqlKeyInput, setSqlKeyInput] = useState("");
   const [sendTarget, setSendTarget] = useState("文件传输助手");
   const [sendContent, setSendContent] = useState("这是一条 Antigravity 微信桥接测试消息");
@@ -18,12 +19,27 @@ export function DiagnosticView() {
   useEffect(() => {
     api.getPlatformInfo().then(setPlatform);
     api.getMemeEmotions().then(setEmotions);
+    api.getConfig().then((cfg) => {
+      const dbDir = cfg?.general?.wechat_db_dir;
+      if (typeof dbDir === "string") {
+        setWechatDbDir(dbDir);
+      }
+    });
   }, []);
 
   const runCheck = async () => {
     setEnvLines(["正在检测平台、微信进程、SQLCipher 密钥与 AGY CLI..."]);
     const lines = await api.runEnvCheck();
     setEnvLines(lines);
+  };
+
+  const handleSaveDbDir = async () => {
+    const res = await api.setConfigValue("general", "wechat_db_dir", wechatDbDir.trim());
+    if (res.ok) {
+      runCheck();
+    } else {
+      alert(res.message);
+    }
   };
 
   const handleImportKey = async () => {
@@ -101,6 +117,17 @@ export function DiagnosticView() {
             </div>
             <div className="text-xs text-[#7c9cc4] whitespace-pre-wrap leading-relaxed bg-[#060a13]/60 rounded-xl p-3 border border-white/10">
               {envLines.join("\n")}
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={wechatDbDir}
+                onChange={(e) => setWechatDbDir(e.target.value)}
+                placeholder="自定义微信数据目录 (xwechat_files，留空自动探测)..."
+                className="glass-input flex-1 px-3 py-1.5 text-xs"
+              />
+              <button onClick={handleSaveDbDir} className="btn-glass px-3 py-1.5 text-xs">
+                保存目录
+              </button>
             </div>
             <div className="flex gap-2">
               <input

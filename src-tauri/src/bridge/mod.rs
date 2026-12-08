@@ -1,3 +1,4 @@
+pub mod db_locator;
 #[cfg(target_os = "linux")]
 pub mod linux_backend;
 pub mod meme_manager;

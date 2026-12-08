@@ -40,6 +40,10 @@ struct CliArgs {
     /// Internal helper (Linux): extract SQLCipher keys to JSON file
     #[arg(long)]
     extract_linux_keys: Option<String>,
+
+    /// Internal helper (Linux): explicit WeChat DB directory passed under pkexec
+    #[arg(long)]
+    db_dir: Option<String>,
 }
 
 fn get_wakeup_port_path() -> PathBuf {
@@ -139,7 +143,10 @@ fn main() {
     if let Some(ref out_json) = args.extract_linux_keys {
         #[cfg(target_os = "linux")]
         {
-            std::process::exit(bridge::linux_backend::run_privileged_key_extract_cli(out_json));
+            std::process::exit(bridge::linux_backend::run_privileged_key_extract_cli(
+                out_json,
+                args.db_dir.as_deref(),
+            ));
         }
         #[cfg(not(target_os = "linux"))]
         {

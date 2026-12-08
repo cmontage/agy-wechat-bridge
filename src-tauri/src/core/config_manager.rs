@@ -35,7 +35,8 @@ pub fn default_config_value() -> Value {
             "enabled": true,
             "dry_run": true,
             "poll_interval": 0.5,
-            "skip_older_seconds": 15.0
+            "skip_older_seconds": 15.0,
+            "wechat_db_dir": ""
         },
         "agy": {
             "cli_path": "agy",

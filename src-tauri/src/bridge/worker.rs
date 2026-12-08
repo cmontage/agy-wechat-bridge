@@ -1,7 +1,9 @@
+use crate::bridge::db_locator::DbDirResolution;
 use crate::bridge::parsers;
 use crate::bridge::sqlcipher::{
     spawn_listener, ChatItem, WeChatDb, WeChatKeyStore, WeChatMessage,
 };
+use crate::core::config_manager::ConfigManager;
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +25,7 @@ fn now_ts() -> f64 {
 
 #[derive(Clone)]
 pub struct WeChatWorker {
+    config_mgr: ConfigManager,
     pub key_store: WeChatKeyStore,
     pub db: Arc<RwLock<Option<WeChatDb>>>,
     pub my_wxid: Arc<RwLock<String>>,
@@ -39,8 +42,9 @@ pub struct WeChatWorker {
 }
 
 impl WeChatWorker {
-    pub fn new() -> Self {
+    pub fn new(config_mgr: ConfigManager) -> Self {
         Self {
+            config_mgr,
             key_store: WeChatKeyStore::load_default(),
             db: Arc::new(RwLock::new(None)),
             my_wxid: Arc::new(RwLock::new(String::new())),
@@ -57,13 +61,30 @@ impl WeChatWorker {
         }
     }
 
+    pub fn resolve_db_dir(&self) -> DbDirResolution {
+        let custom = self.config_mgr.get_str("general", "wechat_db_dir", "");
+        os_backend::detect_db_dir_detailed(&custom)
+    }
+
     pub fn connect(&self) -> (bool, String) {
         os_backend::keep_system_awake();
-        let Some(db_dir) = os_backend::auto_detect_db_dir() else {
+        let res = self.resolve_db_dir();
+        let Some(db_dir) = res.path else {
             self.is_connected.store(false, Ordering::Relaxed);
+            let sample = res
+                .checked
+                .iter()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
             return (
                 false,
-                "未找到微信数据目录 (xwechat_files)，请确认微信 4.x 客户端正在运行并已登录".to_string(),
+                format!(
+                    "未找到微信数据目录 (xwechat_files)，请确认微信 4.x 已登录并在「系统诊断」中可手动指定目录（已检查 {} 处，如: {}）",
+                    res.checked.len(),
+                    sample
+                ),
             );
         };
         let db = match WeChatDb::open(db_dir, self.key_store.clone()) {
@@ -135,7 +156,7 @@ impl WeChatWorker {
         if let Some(ref db) = *self.db.read().unwrap() {
             return self.key_store.import_keys(raw_text, Some(&db.db_files));
         }
-        if let Some(dir) = os_backend::auto_detect_db_dir() {
+        if let Some(dir) = self.resolve_db_dir().path {
             if let Ok(probe_db) = WeChatDb::open(dir, self.key_store.clone()) {
                 return self.key_store.import_keys(raw_text, Some(&probe_db.db_files));
             }
@@ -145,7 +166,8 @@ impl WeChatWorker {
 
     pub fn extract_sqlcipher_keys(&self) -> (bool, String) {
         let db_opt = self.db.read().unwrap().clone().or_else(|| {
-            os_backend::auto_detect_db_dir()
+            self.resolve_db_dir()
+                .path
                 .and_then(|d| WeChatDb::open(d, self.key_store.clone()).ok())
         });
         let Some(db) = db_opt else {
@@ -153,7 +175,7 @@ impl WeChatWorker {
         };
         #[cfg(target_os = "linux")]
         {
-            os_backend::extract_keys_via_pkexec(&self.key_store, &db.db_files)
+            os_backend::extract_keys_via_pkexec(&self.key_store, &db.db_files, &db.db_dir)
         }
         #[cfg(target_os = "windows")]
         {
@@ -349,9 +371,10 @@ impl WeChatWorker {
     }
 
     pub fn diagnose_environment(&self) -> Vec<String> {
+        let db_res = self.resolve_db_dir();
         let (ok, msg) = self.connect();
         let wxid = self.my_wxid.read().unwrap().clone();
         let nick = self.my_nickname.read().unwrap().clone();
-        os_backend::diagnose_environment(ok, &wxid, &nick, &msg)
+        os_backend::diagnose_environment(ok, &wxid, &nick, &msg, &db_res)
     }
 }

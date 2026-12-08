@@ -1,3 +1,4 @@
+use crate::bridge::db_locator::{check_candidate_dir, resolve_override_dir, DbDirResolution};
 use crate::bridge::sqlcipher::{verify_key_on_db, WeChatKeyStore};
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -37,8 +38,15 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
 const CF_HDROP: u32 = 15;
 
-pub fn auto_detect_db_dir() -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+pub fn detect_db_dir_detailed(configured_dir: &str) -> DbDirResolution {
+    let mut res = DbDirResolution::empty();
+    let env_dir = env::var("WECHAT_DB_DIR").ok();
+    if let Some((hit, src)) = resolve_override_dir(configured_dir, env_dir.as_deref(), &mut res.checked) {
+        res.path = Some(hit);
+        res.source = src;
+        return res;
+    }
+
     if let Ok(appdata) = env::var("APPDATA") {
         let ini_dir = PathBuf::from(&appdata).join("Tencent").join("xwechat").join("config");
         if let Ok(entries) = fs::read_dir(&ini_dir) {
@@ -49,9 +57,12 @@ pub fn auto_detect_db_dir() -> Option<PathBuf> {
                             let val = line.trim();
                             if val.contains(":\\") || val.contains("xwechat_files") {
                                 let p = PathBuf::from(val.split('=').next_back().unwrap_or(val).trim());
-                                if p.is_dir() {
-                                    candidates.push(p.clone());
-                                    candidates.push(p.join("xwechat_files"));
+                                for cand in [p.clone(), p.join("xwechat_files")] {
+                                    if let Some(hit) = check_candidate_dir(&cand, &mut res.checked) {
+                                        res.path = Some(hit);
+                                        res.source = "Windows 微信注册表/INI 配置目录".to_string();
+                                        return res;
+                                    }
                                 }
                             }
                         }
@@ -61,15 +72,22 @@ pub fn auto_detect_db_dir() -> Option<PathBuf> {
         }
     }
     if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join("Documents").join("xwechat_files"));
-        candidates.push(home.join("xwechat_files"));
-    }
-    for c in candidates {
-        if c.is_dir() && !crate::bridge::sqlcipher::find_account_dirs(&c).is_empty() {
-            return Some(c);
+        for (cand, label) in [
+            (home.join("Documents").join("xwechat_files"), "默认文档目录 (Documents)"),
+            (home.join("xwechat_files"), "用户主目录 (xwechat_files)"),
+        ] {
+            if let Some(hit) = check_candidate_dir(&cand, &mut res.checked) {
+                res.path = Some(hit);
+                res.source = label.to_string();
+                return res;
+            }
         }
     }
-    None
+    res
+}
+
+pub fn auto_detect_db_dir() -> Option<PathBuf> {
+    detect_db_dir_detailed("").path
 }
 
 pub fn find_weixin_pids() -> Vec<u32> {
@@ -419,8 +437,30 @@ pub fn send_message(chat_name: &str, text: &str, images: &[String]) -> (bool, St
     (true, String::new())
 }
 
-pub fn diagnose_environment(db_ok: bool, wxid: &str, nickname: &str, db_msg: &str) -> Vec<String> {
+pub fn diagnose_environment(
+    db_ok: bool,
+    wxid: &str,
+    nickname: &str,
+    db_msg: &str,
+    db_res: &DbDirResolution,
+) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(ref p) = db_res.path {
+        lines.push(format!("✔ 微信数据目录: {} ({})", p.display(), db_res.source));
+    } else {
+        let preview = db_res
+            .checked
+            .iter()
+            .take(4)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "✘ 微信数据目录: 未定位到 xwechat_files（已排查 {} 处: {}）",
+            db_res.checked.len(),
+            preview
+        ));
+    }
     if let Some((hwnd, title, w, h)) = find_wechat_window() {
         lines.push(format!("✔ 微信窗口: 已找到 [{}] (HWND={}, {}x{})", title, hwnd, w, h));
     } else {

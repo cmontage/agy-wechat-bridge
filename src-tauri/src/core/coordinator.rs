@@ -108,7 +108,7 @@ impl BridgeCoordinator {
         let cli_path = config_mgr.get_str("agy", "cli_path", "agy");
         let timeout = config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
         let agy_driver = AgyDriver::new(&cli_path, timeout);
-        let wechat_worker = WeChatWorker::new();
+        let wechat_worker = WeChatWorker::new(config_mgr.clone());
         let tag_mgr = TagManager::load_default();
 
         Self {

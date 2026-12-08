@@ -605,6 +605,23 @@ fn decode_message_payload(raw_bytes: Option<&[u8]>, raw_str: Option<&str>, comp:
 
 pub fn find_account_dirs(db_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
+    // Level 3 tolerance: user pointed directly to .../xwechat_files/<wxid>/db_storage
+    if db_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("db_storage"))
+        .unwrap_or(false)
+        && db_dir.is_dir()
+    {
+        if let Some(parent) = db_dir.parent() {
+            return vec![parent.to_path_buf()];
+        }
+    }
+    // Level 2 tolerance: user pointed directly to .../xwechat_files/<wxid>
+    if db_dir.join("db_storage").is_dir() {
+        return vec![db_dir.to_path_buf()];
+    }
+    // Level 1 (standard): .../xwechat_files containing <wxid>/db_storage
     if let Ok(entries) = fs::read_dir(db_dir) {
         for e in entries.flatten() {
             let p = e.path();

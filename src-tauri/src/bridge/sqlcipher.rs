@@ -363,44 +363,126 @@ pub struct KeyCandidate {
     pub kind: CandidateKind,
 }
 
-/// Extract potential SQLCipher 4 key candidates from a process memory buffer.
+/// Single-pass O(N) 64KB 2-byte LUT scanner for SQLCipher 4 key candidates in process memory.
+/// Avoids multi-pass scanning and heap UTF-8/Regex overhead inside hot memory region loops.
 pub fn extract_candidates_from_memory_slice(
     buf: &[u8],
     db_salts: &[(String, [u8; 16], String)],
 ) -> Vec<KeyCandidate> {
     let mut out: Vec<KeyCandidate> = Vec::new();
+    if buf.len() < 32 {
+        return out;
+    }
+
     let mut seen_general: HashSet<Vec<u8>> = HashSet::new();
     let mut seen_targeted: HashSet<(String, Vec<u8>)> = HashSet::new();
 
-    // 1. Standard x'<64|96 hex>' SQLCipher pragma literals
-    let text_lossy = String::from_utf8_lossy(buf);
-    let hex_re = Regex::new(r"[xX]'([0-9a-fA-F]{64}|[0-9a-fA-F]{96})'").unwrap();
-    for cap in hex_re.captures_iter(&text_lossy) {
-        if let Ok(raw) = hex::decode(&cap[1]) {
-            if (raw.len() == 32 || raw.len() == 48) && seen_general.insert(raw.clone()) {
-                out.push(KeyCandidate {
-                    target_rel: None,
-                    bytes: raw,
-                    kind: CandidateKind::PragmaLiteral,
-                });
+    const TAG_PRAGMA: u8 = 0x01;
+    const TAG_BIN_SALT: u8 = 0x02;
+    const TAG_HEX_SALT: u8 = 0x04;
+    const TAG_WCDB: u8 = 0x08;
+
+    let mut lut = vec![0u8; 65536];
+    let mut bin_salts: HashMap<[u8; 2], Vec<usize>> = HashMap::new();
+    let mut hex_salts: HashMap<[u8; 2], Vec<usize>> = HashMap::new();
+
+    lut[((b'x' as usize) << 8) | (b'\'' as usize)] |= TAG_PRAGMA;
+    lut[((b'X' as usize) << 8) | (b'\'' as usize)] |= TAG_PRAGMA;
+    lut[((b'c' as usize) << 8) | (b'o' as usize)] |= TAG_WCDB;
+
+    for (db_idx, (_, salt_bytes, salt_hex)) in db_salts.iter().enumerate() {
+        let bk = [salt_bytes[0], salt_bytes[1]];
+        lut[((bk[0] as usize) << 8) | (bk[1] as usize)] |= TAG_BIN_SALT;
+        bin_salts.entry(bk).or_default().push(db_idx);
+
+        let hb = salt_hex.as_bytes();
+        if hb.len() == 32 {
+            let h0 = hb[0].to_ascii_lowercase();
+            let h1 = hb[1].to_ascii_lowercase();
+            let hk = [h0, h1];
+            hex_salts.entry(hk).or_default().push(db_idx);
+            for a in [h0, h0.to_ascii_uppercase()] {
+                for b in [h1, h1.to_ascii_uppercase()] {
+                    lut[((a as usize) << 8) | (b as usize)] |= TAG_HEX_SALT;
+                }
             }
         }
     }
 
-    // 2. Salt-anchored search per encrypted database:
-    //    (a) ASCII hex salt preceded by 64 hex chars (e.g. concatenated key+salt without x'' quotes)
-    //    (b) Raw 16-byte binary salt in heap/struct near 32-byte key material
-    for (rel, salt_bytes, salt_hex) in db_salts {
-        let salt_ascii = salt_hex.as_bytes();
-        if salt_ascii.len() == 32 && buf.len() >= 96 {
-            let mut pos = 64usize;
-            while pos + 32 <= buf.len() {
-                let win = &buf[pos..pos + 32];
-                if win.eq_ignore_ascii_case(salt_ascii) {
-                    let key_ascii = &buf[pos - 64..pos];
-                    if key_ascii.iter().all(|b| b.is_ascii_hexdigit()) {
-                        if let Ok(mut raw) = hex::decode(key_ascii) {
-                            raw.extend_from_slice(salt_bytes);
+    let marker = b"com.Tencent.WCDB.Config.Cipher";
+    let end = buf.len() - 1;
+    let mut i = 0usize;
+    while i < end {
+        let tag = lut[((buf[i] as usize) << 8) | (buf[i + 1] as usize)];
+        if tag == 0 {
+            i += 1;
+            continue;
+        }
+
+        if (tag & TAG_PRAGMA) != 0 && i + 67 <= buf.len() {
+            let start = i + 2;
+            let matched_hex = if start + 97 <= buf.len()
+                && buf[start + 96] == b'\''
+                && buf[start..start + 96].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                Some(&buf[start..start + 96])
+            } else if buf[start + 64] == b'\''
+                && buf[start..start + 64].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                Some(&buf[start..start + 64])
+            } else {
+                None
+            };
+            if let Some(hex_slice) = matched_hex {
+                if let Ok(raw) = hex::decode(hex_slice) {
+                    if (raw.len() == 32 || raw.len() == 48) && seen_general.insert(raw.clone()) {
+                        out.push(KeyCandidate {
+                            target_rel: None,
+                            bytes: raw,
+                            kind: CandidateKind::PragmaLiteral,
+                        });
+                    }
+                }
+            }
+        }
+
+        if (tag & TAG_BIN_SALT) != 0 && i + 16 <= buf.len() {
+            if let Some(db_indices) = bin_salts.get(&[buf[i], buf[i + 1]]) {
+                for &db_idx in db_indices {
+                    let (ref rel, salt_bytes, _) = db_salts[db_idx];
+                    if &buf[i..i + 16] == salt_bytes {
+                        let ws = i.saturating_sub(128);
+                        let we = (i + 128).min(buf.len());
+                        let w = &buf[ws..we];
+                        let mut off = 0usize;
+                        while off + 32 <= w.len() {
+                            let cand = w[off..off + 32].to_vec();
+                            if cand != [0u8; 32]
+                                && seen_targeted.insert((rel.clone(), cand.clone()))
+                            {
+                                out.push(KeyCandidate {
+                                    target_rel: Some(rel.clone()),
+                                    bytes: cand,
+                                    kind: CandidateKind::BinaryStruct,
+                                });
+                            }
+                            off += 8;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (tag & TAG_HEX_SALT) != 0 && i >= 64 && i + 32 <= buf.len() {
+            let lk = [buf[i].to_ascii_lowercase(), buf[i + 1].to_ascii_lowercase()];
+            if let Some(db_indices) = hex_salts.get(&lk) {
+                for &db_idx in db_indices {
+                    let (ref rel, salt_bytes, ref salt_hex) = db_salts[db_idx];
+                    if buf[i..i + 32].eq_ignore_ascii_case(salt_hex.as_bytes())
+                        && buf[i - 64..i].iter().all(|b| b.is_ascii_hexdigit())
+                    {
+                        if let Ok(mut raw) = hex::decode(&buf[i - 64..i]) {
+                            raw.extend_from_slice(&salt_bytes);
                             if seen_targeted.insert((rel.clone(), raw.clone())) {
                                 out.push(KeyCandidate {
                                     target_rel: Some(rel.clone()),
@@ -410,60 +492,29 @@ pub fn extract_candidates_from_memory_slice(
                             }
                         }
                     }
-                    pos += 32;
-                } else {
-                    pos += 1;
                 }
             }
         }
 
-        let mut pos = 0usize;
-        while pos + 16 <= buf.len() {
-            if let Some(found_rel) = buf[pos..].windows(16).position(|w| w == salt_bytes) {
-                let idx = pos + found_rel;
-                pos = idx + 16;
-                let ws = idx.saturating_sub(128);
-                let we = (idx + 128).min(buf.len());
-                let w = &buf[ws..we];
-                let mut off = 0usize;
-                while off + 32 <= w.len() {
-                    let cand = w[off..off + 32].to_vec();
-                    if cand != [0u8; 32] && seen_targeted.insert((rel.clone(), cand.clone())) {
-                        out.push(KeyCandidate {
-                            target_rel: Some(rel.clone()),
-                            bytes: cand,
-                            kind: CandidateKind::BinaryStruct,
-                        });
-                    }
-                    off += 8;
+        if (tag & TAG_WCDB) != 0 && i + marker.len() <= buf.len() && &buf[i..i + marker.len()] == marker {
+            let ws = i.saturating_sub(512);
+            let we = (i + 1024).min(buf.len());
+            let w = &buf[ws..we];
+            let mut off = 0usize;
+            while off + 32 <= w.len() {
+                let cand = w[off..off + 32].to_vec();
+                if cand != [0u8; 32] && seen_general.insert(cand.clone()) {
+                    out.push(KeyCandidate {
+                        target_rel: None,
+                        bytes: cand,
+                        kind: CandidateKind::WcdbMarker,
+                    });
                 }
-            } else {
-                break;
+                off += 8;
             }
         }
-    }
 
-    // 3. WCDB config marker fallback
-    let marker = b"com.Tencent.WCDB.Config.Cipher";
-    let mut pos = 0usize;
-    while let Some(rel_pos) = buf[pos..].windows(marker.len()).position(|w| w == marker) {
-        let idx = pos + rel_pos;
-        pos = idx + marker.len();
-        let ws = idx.saturating_sub(512);
-        let we = (idx + 1024).min(buf.len());
-        let w = &buf[ws..we];
-        let mut off = 0usize;
-        while off + 32 <= w.len() {
-            let cand = w[off..off + 32].to_vec();
-            if cand != [0u8; 32] && seen_general.insert(cand.clone()) {
-                out.push(KeyCandidate {
-                    target_rel: None,
-                    bytes: cand,
-                    kind: CandidateKind::WcdbMarker,
-                });
-            }
-            off += 8;
-        }
+        i += 1;
     }
 
     out
@@ -1409,9 +1460,9 @@ mod tests {
         let key_hex = hex::encode(&key32);
         let salt_hex = hex::encode(salt);
 
-        let mut mem = vec![0u8; 512];
-        // Case A: bare 64-hex + 32-salt-hex ASCII string
-        let bare = format!("{}{}", key_hex, salt_hex);
+        let mut mem = vec![0u8; 768];
+        // Case A: bare 64-hex + 32-salt-hex ASCII string (mixed uppercase)
+        let bare = format!("{}{}", key_hex.to_uppercase(), salt_hex.to_uppercase());
         mem[32..32 + 96].copy_from_slice(bare.as_bytes());
         // Case B: binary struct [key32][u64 pad][salt16]
         mem[240..272].copy_from_slice(&key32);
@@ -1419,6 +1470,11 @@ mod tests {
         // Case C: SQLCipher pragma x'<96hex>'
         let pragma = format!("PRAGMA key = \"x'{}{}'\";", key_hex, salt_hex);
         mem[350..350 + pragma.len()].copy_from_slice(pragma.as_bytes());
+        // Case D: WCDB marker + nearby 32-byte key
+        let wcdb_key: Vec<u8> = (0x41u8..=0x60u8).collect();
+        mem[464..496].copy_from_slice(&wcdb_key);
+        let wcdb_marker = b"com.Tencent.WCDB.Config.Cipher";
+        mem[520..520 + wcdb_marker.len()].copy_from_slice(wcdb_marker);
 
         let salts = vec![("contact/contact.db".to_string(), salt, salt_hex)];
         let cands = extract_candidates_from_memory_slice(&mem, &salts);
@@ -1433,6 +1489,9 @@ mod tests {
         assert!(cands
             .iter()
             .any(|c| c.kind == CandidateKind::BinaryStruct && c.target_rel.as_deref() == Some("contact/contact.db") && c.bytes == key32));
+        assert!(cands
+            .iter()
+            .any(|c| c.kind == CandidateKind::WcdbMarker && c.bytes == wcdb_key));
     }
 
     #[test]

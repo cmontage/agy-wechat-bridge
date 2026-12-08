@@ -28,6 +28,12 @@ install_deps() {
     # shellcheck disable=SC1091
     source "${HOME}/.cargo/env"
   fi
+  if command -v rustup >/dev/null 2>&1; then
+    if ! rustc --version >/dev/null 2>&1; then
+      rustup toolchain install stable
+      rustup default stable
+    fi
+  fi
 
   npm ci
   echo "[dev_linux] Setup complete! Next try: ./packaging/dev_linux.sh debug-keys"

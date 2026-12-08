@@ -225,21 +225,37 @@ fn scan_process_memory_with_stats(
         }
     };
 
-    let mut regions: Vec<(u64, u64)> = Vec::new();
+    let mut regions: Vec<(u8, u64, u64)> = Vec::new();
     for line in maps_txt.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 2 || !parts[1].contains('r') || !parts[1].contains('w') {
             continue;
         }
+        let pathname = if parts.len() >= 6 { parts[5] } else { "" };
+        if pathname.starts_with("/dev/")
+            || matches!(pathname, "[vvar]" | "[vdso]" | "[vsyscall]")
+        {
+            continue;
+        }
+        let prio: u8 = if pathname == "[heap]" {
+            0
+        } else if pathname.is_empty() || pathname.starts_with("[anon:") {
+            1
+        } else if !pathname.starts_with('/') {
+            2
+        } else {
+            3
+        };
         if let Some((a, b)) = parts[0].split_once('-') {
             if let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16)) {
                 let sz = end.saturating_sub(start);
                 if sz > 0 && sz <= 256 * 1024 * 1024 {
-                    regions.push((start, sz));
+                    regions.push((prio, start, sz));
                 }
             }
         }
     }
+    regions.sort_by_key(|r| (r.0, r.1));
     stats.regions_total = regions.len();
 
     let mut mem_f = match fs::File::open(format!("/proc/{}/mem", pid)) {
@@ -263,7 +279,7 @@ fn scan_process_memory_with_stats(
 
     const MAX_PASSPHRASE_CHECKS: usize = 16;
 
-    for (start, sz) in regions {
+    for (_prio, start, sz) in regions {
         if found.len() >= db_files.len() {
             break;
         }
@@ -427,7 +443,7 @@ pub fn run_debug_scan_keys_cli(db_dir_override: Option<&str>) -> i32 {
             .trim()
             .to_string();
         println!("Scanning PID {} (comm={})...", pid, comm);
-        let (found, st) = scan_process_memory_with_stats(pid, &db_files, 15);
+        let (found, st) = scan_process_memory_with_stats(pid, &db_files, 30);
         println!(
             "  Stats: regions={}/{}, read={:.1} MB, time={}ms, timeout={}",
             st.regions_scanned,

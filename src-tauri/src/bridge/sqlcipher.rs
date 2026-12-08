@@ -106,7 +106,7 @@ impl WeChatKeyStore {
     }
 
     pub fn get_key_for_db(&self, rel_path: &str) -> Option<(Vec<u8>, bool)> {
-        let norm = rel_path.replace('\\', "/");
+        let norm = normalize_rel_db_key(rel_path);
         let base = Path::new(&norm)
             .file_name()
             .and_then(|s| s.to_str())
@@ -165,7 +165,7 @@ impl WeChatKeyStore {
             );
         }
 
-        let hex_re = Regex::new(r"^[0-9a-fA-F]{64,96}$").unwrap();
+        let hex_re = Regex::new(r"^[0-9a-fA-F]{64}$|^[0-9a-fA-F]{96}$").unwrap();
         let single_re = Regex::new(r"^(?:[xX]')?([0-9a-fA-F]{64}|[0-9a-fA-F]{96})'?$").unwrap();
         let mut parsed_per_db: BTreeMap<String, String> = BTreeMap::new();
         let mut parsed_master = String::new();
@@ -176,12 +176,8 @@ impl WeChatKeyStore {
                 Ok(serde_json::Value::Object(map)) => {
                     if let Some(serde_json::Value::Object(kmap)) = map.get("keys") {
                         for (k, v) in kmap {
-                            if let Some(s) = v.as_str() {
-                                let st = s.trim();
-                                if hex_re.is_match(st) {
-                                    parsed_per_db
-                                        .insert(k.replace('\\', "/"), st.to_lowercase());
-                                }
+                            if let Some(hex_k) = extract_hex_key_from_value(v, &hex_re) {
+                                parsed_per_db.insert(normalize_rel_db_key(k), hex_k);
                             }
                         }
                     }
@@ -196,15 +192,29 @@ impl WeChatKeyStore {
                         }
                     }
                     for (k, v) in map {
-                        if !matches!(k.as_str(), "keys" | "master_key" | "passphrase") {
-                            if let Some(s) = v.as_str() {
-                                let st = s.trim();
-                                if hex_re.is_match(st) {
-                                    parsed_per_db
-                                        .insert(k.replace('\\', "/"), st.to_lowercase());
-                                }
+                        if !matches!(
+                            k.as_str(),
+                            "keys"
+                                | "master_key"
+                                | "passphrase"
+                                | "version"
+                                | "binary"
+                                | "hook_off"
+                                | "captured_at"
+                        ) {
+                            if let Some(hex_k) = extract_hex_key_from_value(&v, &hex_re) {
+                                parsed_per_db.insert(normalize_rel_db_key(&k), hex_k);
                             }
                         }
+                    }
+                    if parsed_per_db.is_empty()
+                        && parsed_master.is_empty()
+                        && parsed_passphrase.is_empty()
+                    {
+                        return (
+                            false,
+                            "JSON 中未找到有效的 64/96 位 hex 密钥或 passphrase 字段".to_string(),
+                        );
                     }
                 }
                 Ok(_) => return (false, "JSON 顶层必须是对象".to_string()),
@@ -221,7 +231,7 @@ impl WeChatKeyStore {
                 if let Some((k, v)) = ln.split_once('=') {
                     let vt = v.trim().trim_matches('\'').trim_matches('"');
                     if hex_re.is_match(vt) {
-                        parsed_per_db.insert(k.trim().replace('\\', "/"), vt.to_lowercase());
+                        parsed_per_db.insert(normalize_rel_db_key(k), vt.to_lowercase());
                     }
                 }
             }
@@ -245,10 +255,16 @@ impl WeChatKeyStore {
                     if let Some(h) = parsed_per_db.get(rel).or_else(|| parsed_per_db.get(base)) {
                         if let Ok(kb) = hex::decode(h) {
                             if verify_key_on_db(full, &kb, false) {
+                                upgraded.insert(rel.clone(), h.clone());
                                 verified += 1;
-                            } else if kb.len() == 32 && verify_key_on_db(full, &kb, true) {
-                                if let Some(salt) = read_db_salt(full) {
-                                    upgraded.insert(rel.clone(), hex::encode(derive_sqlcipher4_key(&kb, &salt)));
+                            } else if kb.len() == 32 {
+                                if let Some(derived) = try_derive_verified_key_for_db(full, &kb, true) {
+                                    upgraded.insert(rel.clone(), hex::encode(derived));
+                                    verified += 1;
+                                } else if let Some(derived) =
+                                    try_derive_verified_key_for_db(full, h.as_bytes(), true)
+                                {
+                                    upgraded.insert(rel.clone(), hex::encode(derived));
                                     verified += 1;
                                 }
                             }
@@ -258,26 +274,54 @@ impl WeChatKeyStore {
                 for (k, v) in upgraded {
                     parsed_per_db.insert(k, v);
                 }
-            } else if !parsed_master.is_empty() {
-                if let Ok(kb) = hex::decode(&parsed_master) {
-                    for (rel, full) in files {
-                        if verify_key_on_db(full, &kb, false) {
-                            parsed_per_db.insert(rel.clone(), parsed_master.clone());
-                            verified += 1;
-                        } else if kb.len() == 32 && verify_key_on_db(full, &kb, true) {
-                            if let Some(salt) = read_db_salt(full) {
-                                parsed_per_db.insert(rel.clone(), hex::encode(derive_sqlcipher4_key(&kb, &salt)));
-                                verified += 1;
-                            }
+            } else {
+                let mut modes: Vec<(Vec<u8>, bool)> = Vec::new();
+                let seed = if !parsed_master.is_empty() {
+                    &parsed_master
+                } else {
+                    &parsed_passphrase
+                };
+                if let Some(cap) = single_re.captures(seed.trim()) {
+                    let hex_str = cap[1].to_lowercase();
+                    if let Ok(kb) = hex::decode(&hex_str) {
+                        modes.push((kb.clone(), false));
+                        if kb.len() == 32 {
+                            modes.push((kb, true));
+                        }
+                    }
+                    modes.push((hex_str.into_bytes(), true));
+                } else if !seed.trim().is_empty() {
+                    modes.push((seed.trim().as_bytes().to_vec(), true));
+                }
+
+                let mut winning_mode: Option<(Vec<u8>, bool)> = None;
+                if let Some((_first_rel, first_full)) =
+                    files.iter().find(|(_, p)| read_db_salt(p).is_some())
+                {
+                    for mode in &modes {
+                        if try_derive_verified_key_for_db(first_full, &mode.0, mode.1).is_some() {
+                            winning_mode = Some(mode.clone());
+                            break;
                         }
                     }
                 }
-            } else if !parsed_passphrase.is_empty() {
-                let pb = parsed_passphrase.as_bytes();
-                for full in files.values() {
-                    if verify_key_on_db(full, pb, true) {
-                        verified += 1;
+                let active_modes: Vec<(Vec<u8>, bool)> = match winning_mode {
+                    Some(m) => vec![m],
+                    None => modes,
+                };
+                for (rel, full) in files {
+                    for mode in &active_modes {
+                        if let Some(derived) = try_derive_verified_key_for_db(full, &mode.0, mode.1)
+                        {
+                            parsed_per_db.insert(rel.clone(), hex::encode(derived));
+                            verified += 1;
+                            break;
+                        }
                     }
+                }
+                if verified > 0 {
+                    parsed_master.clear();
+                    parsed_passphrase.clear();
                 }
             }
             if verified == 0 {
@@ -291,11 +335,55 @@ impl WeChatKeyStore {
 
         self.set_db_keys(parsed_per_db, &parsed_master, &parsed_passphrase);
         let detail = if db_files.is_some() {
-            format!("已校验 {} 个数据库", verified)
+            format!("已校验并缓存 {} 个数据库", verified)
         } else {
             "已保存密钥（待连接数据库时校验）".to_string()
         };
         (true, format!("SQLCipher 密钥导入成功 ({})", detail))
+    }
+}
+
+fn normalize_rel_db_key(k: &str) -> String {
+    let mut s = k.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("db_storage/") {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn extract_hex_key_from_value(v: &serde_json::Value, hex_re: &Regex) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let t = s
+                .trim()
+                .trim_start_matches("x'")
+                .trim_start_matches("X'")
+                .trim_end_matches('\'');
+            if hex_re.is_match(t) {
+                Some(t.to_lowercase())
+            } else {
+                None
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            for field in ["enc_key", "key", "aes_key", "hex"] {
+                if let Some(s) = obj.get(field).and_then(|x| x.as_str()) {
+                    let t = s
+                        .trim()
+                        .trim_start_matches("x'")
+                        .trim_start_matches("X'")
+                        .trim_end_matches('\'');
+                    if hex_re.is_match(t) {
+                        return Some(t.to_lowercase());
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -558,38 +646,55 @@ pub fn decrypt_page(
     Ok(out)
 }
 
-pub fn verify_key_on_page1(page1: &[u8; PAGE_SZ], key_material: &[u8], is_passphrase: bool) -> bool {
+pub fn try_derive_verified_key_from_page1(
+    page1: &[u8; PAGE_SZ],
+    key_material: &[u8],
+    is_passphrase: bool,
+) -> Option<[u8; 32]> {
     if &page1[..16] == SQLITE_MAGIC {
-        return true;
+        let mut raw = [0u8; 32];
+        let n = key_material.len().min(32);
+        raw[..n].copy_from_slice(&key_material[..n]);
+        return Some(raw);
     }
     let salt = &page1[..16];
     if !is_passphrase && key_material.len() == 48 && &key_material[32..48] != salt {
-        return false;
+        return None;
     }
-    let aes_key: Vec<u8> = if is_passphrase || (key_material.len() != 32 && key_material.len() != 48) {
-        derive_sqlcipher4_key(key_material, salt).to_vec()
+    let aes_key: [u8; 32] = if is_passphrase || (key_material.len() != 32 && key_material.len() != 48) {
+        derive_sqlcipher4_key(key_material, salt)
     } else {
-        key_material[..32].to_vec()
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&key_material[..32]);
+        k
     };
     if !verify_page1_hmac_sha512(&aes_key, page1) {
-        return false;
+        return None;
     }
-    match decrypt_page(key_material, page1, 1, is_passphrase, salt) {
-        Ok(plain1) => is_valid_sqlite_page1_header(&plain1),
-        Err(_) => false,
+    // Pass already-derived 32-byte raw AES key (`is_passphrase = false`) so PBKDF2 never runs twice
+    match decrypt_page(&aes_key, page1, 1, false, salt) {
+        Ok(plain1) if is_valid_sqlite_page1_header(&plain1) => Some(aes_key),
+        _ => None,
     }
 }
 
-pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool) -> bool {
-    let mut f = match File::open(db_path) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
+pub fn try_derive_verified_key_for_db(
+    db_path: &Path,
+    key_material: &[u8],
+    is_passphrase: bool,
+) -> Option<[u8; 32]> {
+    let mut f = File::open(db_path).ok()?;
     let mut page1 = [0u8; PAGE_SZ];
-    if f.read_exact(&mut page1).is_err() {
-        return false;
-    }
-    verify_key_on_page1(&page1, key_material, is_passphrase)
+    f.read_exact(&mut page1).ok()?;
+    try_derive_verified_key_from_page1(&page1, key_material, is_passphrase)
+}
+
+pub fn verify_key_on_page1(page1: &[u8; PAGE_SZ], key_material: &[u8], is_passphrase: bool) -> bool {
+    try_derive_verified_key_from_page1(page1, key_material, is_passphrase).is_some()
+}
+
+pub fn verify_key_on_db(db_path: &Path, key_material: &[u8], is_passphrase: bool) -> bool {
+    try_derive_verified_key_for_db(db_path, key_material, is_passphrase).is_some()
 }
 
 /// Scan a 4-byte aligned memory region for SQLCipher 4 / WCDB `codec_ctx` struct field signatures.
@@ -1626,5 +1731,60 @@ mod tests {
         let news = db.scan_new_messages_since(&mut wm);
         assert_eq!(news.len(), 1);
         assert_eq!(news[0].content, "新消息到来");
+    }
+
+    #[test]
+    fn test_import_keys_passphrase_json_and_all_keys_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_root = tmp.path().join("xwechat_files");
+        let storage = db_root.join("wxid_pp").join("db_storage");
+        fs::create_dir_all(storage.join("contact")).unwrap();
+
+        // Prepare encrypted contact.db derived from a 32-byte binary passphrase
+        let plain_c = tmp.path().join("plain_pp.db");
+        {
+            let c = Connection::open(&plain_c).unwrap();
+            c.execute_batch("PRAGMA page_size = 4096; CREATE TABLE contact (username TEXT PRIMARY KEY);")
+                .unwrap();
+        }
+        let salt = *b"\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff\x00";
+        let bin_passphrase: Vec<u8> = (0x50u8..=0x6fu8).collect();
+        let derived = derive_sqlcipher4_key(&bin_passphrase, &salt);
+        let enc_c = storage.join("contact").join("contact.db");
+        encrypt_sqlite_for_test(&plain_c, &enc_c, &derived);
+
+        let mut db_files = BTreeMap::new();
+        db_files.insert("contact/contact.db".to_string(), enc_c.clone());
+
+        // 1. wxextract passphrase.json format
+        let ks1 = WeChatKeyStore::new(tmp.path().join("ks1.json"));
+        let pp_json = serde_json::json!({
+            "version": 1,
+            "passphrase": hex::encode(&bin_passphrase),
+            "binary": "/opt/wechat/wechat"
+        })
+        .to_string();
+        let (ok1, msg1) = ks1.import_keys(&pp_json, Some(&db_files));
+        assert!(ok1, "passphrase.json import failed: {}", msg1);
+        assert_eq!(
+            ks1.get_key_for_db("contact/contact.db"),
+            Some((derived.to_vec(), false))
+        );
+
+        // 2. wxextract all_keys.json nested format
+        let ks2 = WeChatKeyStore::new(tmp.path().join("ks2.json"));
+        let all_json = serde_json::json!({
+            "db_storage/contact/contact.db": {
+                "enc_key": hex::encode(derived),
+                "salt": hex::encode(salt)
+            }
+        })
+        .to_string();
+        let (ok2, msg2) = ks2.import_keys(&all_json, Some(&db_files));
+        assert!(ok2, "all_keys.json import failed: {}", msg2);
+        assert_eq!(
+            ks2.get_key_for_db("contact/contact.db"),
+            Some((derived.to_vec(), false))
+        );
     }
 }

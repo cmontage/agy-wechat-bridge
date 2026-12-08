@@ -10,6 +10,10 @@ export function DiagnosticView() {
   const [copiedEnv, setCopiedEnv] = useState(false);
   const [copiedAgy, setCopiedAgy] = useState(false);
   const [sqlKeyInput, setSqlKeyInput] = useState("");
+  const [busyCheck, setBusyCheck] = useState(false);
+  const [busyImport, setBusyImport] = useState(false);
+  const [busyExtract, setBusyExtract] = useState(false);
+  const [actionNotice, setActionNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [sendTarget, setSendTarget] = useState("文件传输助手");
   const [sendContent, setSendContent] = useState("这是一条 Antigravity 微信桥接测试消息");
   const [memeQuery, setMemeQuery] = useState("");
@@ -35,28 +39,41 @@ export function DiagnosticView() {
   }, []);
 
   const runCheck = async () => {
+    setBusyCheck(true);
     setEnvLines(["正在检测平台、微信进程、SQLCipher 密钥与 AGY CLI..."]);
-    const lines = await api.runEnvCheck();
-    setEnvLines(lines);
+    try {
+      const lines = await api.runEnvCheck();
+      setEnvLines(lines);
+    } catch (e) {
+      setEnvLines([`✘ 环境自检调用失败: ${String(e)}`]);
+    } finally {
+      setBusyCheck(false);
+    }
   };
 
   const handleSaveDbDir = async () => {
-    const res = await api.setConfigValue("general", "wechat_db_dir", wechatDbDir.trim());
-    if (res.ok) {
-      runCheck();
-    } else {
-      alert(res.message);
+    try {
+      const res = await api.setConfigValue("general", "wechat_db_dir", wechatDbDir.trim());
+      setActionNotice({ ok: res.ok, text: res.ok ? "已保存自定义微信目录，正在自检..." : res.message });
+      if (res.ok) {
+        await runCheck();
+      }
+    } catch (e) {
+      setActionNotice({ ok: false, text: `保存目录失败: ${String(e)}` });
     }
   };
 
   const handleSaveCliPath = async () => {
     const val = agyCliPath.trim() || "agy";
     setAgyCliPath(val);
-    const res = await api.setConfigValue("agy", "cli_path", val);
-    if (res.ok) {
-      runCheck();
-    } else {
-      alert(res.message);
+    try {
+      const res = await api.setConfigValue("agy", "cli_path", val);
+      setActionNotice({ ok: res.ok, text: res.ok ? "已保存 AGY CLI 路径，正在自检..." : res.message });
+      if (res.ok) {
+        await runCheck();
+      }
+    } catch (e) {
+      setActionNotice({ ok: false, text: `保存 CLI 路径失败: ${String(e)}` });
     }
   };
 
@@ -77,25 +94,46 @@ export function DiagnosticView() {
   };
 
   const handleImportKey = async () => {
-    if (!sqlKeyInput.trim()) return;
-    const res = await api.importSqlcipherKeys(sqlKeyInput);
-    alert(res.message);
-    if (res.ok) {
-      setSqlKeyInput("");
-      runCheck();
+    if (!sqlKeyInput.trim() || busyImport) return;
+    setBusyImport(true);
+    setActionNotice({ ok: true, text: "正在校验并派生全部数据库密钥，请稍候..." });
+    try {
+      const res = await api.importSqlcipherKeys(sqlKeyInput);
+      setActionNotice({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setSqlKeyInput("");
+        await runCheck();
+      }
+    } catch (e) {
+      setActionNotice({ ok: false, text: `导入异常: ${String(e)}` });
+    } finally {
+      setBusyImport(false);
     }
   };
 
   const handleExtractKey = async () => {
+    if (busyExtract) return;
+    setBusyExtract(true);
+    setActionNotice({ ok: true, text: "正在扫描进程内存 / 调用提权提取 SQLCipher 密钥..." });
     setEnvLines(["正在扫描进程内存 / 调用提权提取 SQLCipher 密钥..."]);
-    const res = await api.extractSqlcipherKeys();
-    alert(res.message);
-    runCheck();
+    try {
+      const res = await api.extractSqlcipherKeys();
+      setActionNotice({ ok: res.ok, text: res.message });
+      await runCheck();
+    } catch (e) {
+      setActionNotice({ ok: false, text: `提取异常: ${String(e)}` });
+    } finally {
+      setBusyExtract(false);
+    }
   };
 
   const handleSendTest = async () => {
-    const res = await api.testSendWechat(sendTarget.trim(), sendContent.trim());
-    alert(res.ok ? `成功: ${res.message}` : `失败: ${res.message}`);
+    try {
+      const res = await api.testSendWechat(sendTarget.trim(), sendContent.trim());
+      setActionNotice({ ok: res.ok, text: res.ok ? `测试发送成功: ${res.message}` : `测试发送失败: ${res.message}` });
+    } catch (e) {
+      setActionNotice({ ok: false, text: `发送测试异常: ${String(e)}` });
+    }
   };
 
   const handleTestMeme = async () => {
@@ -163,14 +201,29 @@ export function DiagnosticView() {
                     </>
                   )}
                 </button>
-                <button onClick={runCheck} className="btn-glass px-3.5 py-1.5 text-xs">
-                  运行环境自检
+                <button
+                  onClick={runCheck}
+                  disabled={busyCheck}
+                  className="btn-glass px-3.5 py-1.5 text-xs disabled:opacity-50"
+                >
+                  {busyCheck ? "检测中..." : "运行环境自检"}
                 </button>
               </div>
             </div>
             <div className="text-xs text-[#7c9cc4] whitespace-pre-wrap leading-relaxed bg-[#060a13]/60 rounded-xl p-3 border border-white/10 select-text cursor-text">
               {envLines.join("\n")}
             </div>
+            {actionNotice && (
+              <div
+                className={`text-xs px-3 py-2 rounded-xl border select-text ${
+                  actionNotice.ok
+                    ? "bg-emerald-500/10 border-emerald-400/30 text-emerald-200"
+                    : "bg-rose-500/10 border-rose-400/30 text-rose-200"
+                }`}
+              >
+                {actionNotice.text}
+              </div>
+            )}
             <div className="flex gap-2">
               <input
                 value={wechatDbDir}
@@ -197,15 +250,23 @@ export function DiagnosticView() {
               <input
                 value={sqlKeyInput}
                 onChange={(e) => setSqlKeyInput(e.target.value)}
-                placeholder="粘贴 SQLCipher 密钥 (64/96位 hex 或 JSON)..."
+                placeholder="粘贴 64/96位 hex、passphrase.json 或 all_keys.json..."
                 className="glass-input flex-1 px-3 py-1.5 text-xs"
               />
-              <button onClick={handleImportKey} className="btn-glass px-3 py-1.5 text-xs flex items-center gap-1">
+              <button
+                onClick={handleImportKey}
+                disabled={busyImport || busyExtract}
+                className="btn-glass px-3 py-1.5 text-xs flex items-center gap-1 disabled:opacity-50"
+              >
                 <KeyRound className="w-3.5 h-3.5" />
-                导入
+                {busyImport ? "校验中..." : "导入"}
               </button>
-              <button onClick={handleExtractKey} className="btn-glass px-3 py-1.5 text-xs">
-                自动提取
+              <button
+                onClick={handleExtractKey}
+                disabled={busyExtract || busyImport}
+                className="btn-glass px-3 py-1.5 text-xs disabled:opacity-50"
+              >
+                {busyExtract ? "提取中..." : "自动提取"}
               </button>
             </div>
           </div>

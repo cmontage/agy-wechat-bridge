@@ -12,7 +12,12 @@ use core::platform_detect::detect_platform;
 use core::runtime_paths;
 use fs2::FileExt;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
@@ -35,6 +40,25 @@ struct CliArgs {
     /// Internal helper (Linux): extract SQLCipher keys to JSON file
     #[arg(long)]
     extract_linux_keys: Option<String>,
+}
+
+fn get_wakeup_port_path() -> PathBuf {
+    runtime_paths::get_data_dir().join(".bridge_instance.port")
+}
+
+fn try_wake_existing_instance() -> bool {
+    let Ok(raw) = fs::read_to_string(get_wakeup_port_path()) else {
+        return false;
+    };
+    let Ok(port) = raw.trim().parse::<u16>() else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.write_all(b"SHOW\n");
+    true
 }
 
 fn acquire_single_instance_lock() -> Option<std::fs::File> {
@@ -136,7 +160,13 @@ fn main() {
     let _lock_guard = match acquire_single_instance_lock() {
         Some(f) => f,
         None => {
-            println!("[提示] 检测到桥接控制台已在运行中，请勿重复运行多个实例！");
+            if !args.headless && try_wake_existing_instance() {
+                println!("[提示] 已唤醒正在运行的主窗口。");
+            } else {
+                eprintln!(
+                    "[提示] 检测到已有实例正在运行（可能驻留在系统托盘或后台守护模式）。如需重启请先退出托盘进程或执行 pkill -x agy-wechat-bridge。"
+                );
+            }
             return;
         }
     };
@@ -148,6 +178,9 @@ fn main() {
     let coordinator = BridgeCoordinator::new();
     let coord_for_setup = coordinator.clone();
     let coord_for_close = coordinator.clone();
+    let tray_ready = Arc::new(AtomicBool::new(false));
+    let tray_ready_setup = tray_ready.clone();
+    let tray_ready_close = tray_ready.clone();
 
     tauri::Builder::default()
         .manage(AppState { coordinator })
@@ -168,6 +201,24 @@ fn main() {
                 }),
             );
 
+            // Spawn loopback wake-up listener so relaunching brings the existing window to front
+            let wake_handle = handle.clone();
+            std::thread::spawn(move || {
+                if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+                    if let Ok(addr) = listener.local_addr() {
+                        let _ = fs::write(get_wakeup_port_path(), addr.port().to_string());
+                    }
+                    for conn in listener.incoming().flatten() {
+                        drop(conn);
+                        if let Some(win) = wake_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                }
+            });
+
             // Optional System Tray
             if let (Ok(show_i), Ok(quit_i)) = (
                 MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>),
@@ -180,6 +231,7 @@ fn main() {
                         .on_menu_event(|app_h, event| match event.id.as_ref() {
                             "show" => {
                                 if let Some(win) = app_h.get_webview_window("main") {
+                                    let _ = win.unminimize();
                                     let _ = win.show();
                                     let _ = win.set_focus();
                                 }
@@ -188,6 +240,7 @@ fn main() {
                                 if let Some(st) = app_h.try_state::<AppState>() {
                                     st.coordinator.stop_bridge();
                                 }
+                                let _ = fs::remove_file(get_wakeup_port_path());
                                 app_h.exit(0);
                             }
                             _ => {}
@@ -204,6 +257,7 @@ fn main() {
                                     if visible {
                                         let _ = win.hide();
                                     } else {
+                                        let _ = win.unminimize();
                                         let _ = win.show();
                                         let _ = win.set_focus();
                                     }
@@ -213,7 +267,9 @@ fn main() {
                     if let Some(icon) = app.default_window_icon().cloned() {
                         builder = builder.icon(icon);
                     }
-                    let _ = builder.build(app);
+                    if builder.build(app).is_ok() {
+                        tray_ready_setup.store(true, Ordering::Relaxed);
+                    }
                 }
             }
 
@@ -231,11 +287,13 @@ fn main() {
         .on_window_event(move |window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let platform = detect_platform();
-                if !platform.has_tray_caveat {
+                let bridge_running = coord_for_close.is_running.load(Ordering::Relaxed);
+                if tray_ready_close.load(Ordering::Relaxed) && !platform.has_tray_caveat && bridge_running {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
                     coord_for_close.stop_bridge();
+                    let _ = fs::remove_file(get_wakeup_port_path());
                 }
             }
         })

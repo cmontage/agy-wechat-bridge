@@ -78,6 +78,7 @@ pub struct BridgeCoordinator {
     pub tag_mgr: TagManager,
 
     pub is_running: Arc<AtomicBool>,
+    pub logged_out_confirmed: Arc<AtomicBool>,
     pub stats: Arc<Mutex<BridgeStats>>,
     pub logs_buffer: Arc<Mutex<VecDeque<String>>>,
     pub messages_buffer: Arc<Mutex<VecDeque<MessageLogItem>>>,
@@ -147,6 +148,7 @@ impl BridgeCoordinator {
             wechat_worker,
             tag_mgr,
             is_running: Arc::new(AtomicBool::new(false)),
+            logged_out_confirmed: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(Mutex::new(BridgeStats {
                 received_count: 0,
                 processed_count: 0,
@@ -272,6 +274,20 @@ impl BridgeCoordinator {
             return (false, "启动微信消息监听失败".to_string());
         }
 
+        self.logged_out_confirmed.store(false, Ordering::Relaxed);
+        let leaks = self.wechat_worker.detect_wechat_proxy_env();
+        if !leaks.is_empty() {
+            let desc = leaks
+                .iter()
+                .map(|(pid, vars)| format!("PID {} [{}]", pid, vars.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.log(&format!(
+                "⚠️ [防掉登录告警] 检测到当前微信进程携带代理环境变量 ({})，与国内直连混用极易触发「为了你的账号安全，请重新登录」，建议前往「系统诊断」点击「纯净重启微信」！",
+                desc
+            ));
+        }
+
         self.is_running.store(true, Ordering::Relaxed);
         let coord_worker = self.clone();
         thread::spawn(move || {
@@ -316,6 +332,7 @@ impl BridgeCoordinator {
     }
 
     pub fn stop_bridge(&self) {
+        self.logged_out_confirmed.store(false, Ordering::Relaxed);
         if !self.is_running.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -329,6 +346,13 @@ impl BridgeCoordinator {
 
     fn dispatch_reply(&self, chat_id: &str, chat_name: &str, text: &str, images: &[String]) -> bool {
         let dry_run = self.config_mgr.get_bool("general", "dry_run", true);
+        if !dry_run && self.logged_out_confirmed.load(Ordering::Relaxed) {
+            self.log(&format!(
+                "⚠️ 微信处于掉线守卫状态，已跳过发送给 [{}]",
+                chat_name
+            ));
+            return false;
+        }
         let disp_content = if images.is_empty() {
             text.to_string()
         } else {
@@ -1125,6 +1149,13 @@ impl BridgeCoordinator {
         let coord = self.clone();
         thread::spawn(move || {
             let mut last_sync = 0.0f64;
+            let mut last_wan_probe = 0.0f64;
+            let mut last_heartbeat = now_ts();
+            let mut last_wan_ip = String::new();
+            let mut logged_out_streak = 0u32;
+            let mut logout_alerted = false;
+            let mut forensics_captured = false;
+
             while coord.is_running.load(Ordering::Relaxed) {
                 for _ in 0..15 {
                     if !coord.is_running.load(Ordering::Relaxed) {
@@ -1136,6 +1167,85 @@ impl BridgeCoordinator {
                 let now = now_ts();
                 let hour = Local::now().hour();
                 let is_night = (1..7).contains(&hour);
+
+                // 1. Direct WAN IP baseline probe every 15 minutes (bypasses proxy)
+                if now - last_wan_probe >= 900.0 {
+                    last_wan_probe = now;
+                    if let Some(ip) = coord.wechat_worker.probe_direct_wan_ip() {
+                        if !last_wan_ip.is_empty() && ip != last_wan_ip {
+                            coord.log(&format!(
+                                "🌐 [网络监测] 检测到直连公网 IP 变动: {} -> {}（可能导致微信重连）",
+                                last_wan_ip, ip
+                            ));
+                        }
+                        last_wan_ip = ip;
+                    }
+                }
+
+                // 2. Two-tick safe logout guard + adaptive DB polling rate
+                let logged_out = coord.wechat_worker.is_wechat_logged_out();
+                logged_out_streak = if logged_out {
+                    logged_out_streak.saturating_add(1)
+                } else {
+                    0
+                };
+                let confirmed_logged_out =
+                    logged_out_streak >= 2 || (logged_out && logout_alerted);
+                coord
+                    .logged_out_confirmed
+                    .store(confirmed_logged_out, Ordering::Relaxed);
+                let interval_ms = coord
+                    .wechat_worker
+                    .update_listener_interval(confirmed_logged_out);
+
+                // 3. Heartbeat audit log every 30 minutes
+                if now - last_heartbeat >= 1800.0 {
+                    last_heartbeat = now;
+                    let ip_lbl = if last_wan_ip.is_empty() {
+                        "未知"
+                    } else {
+                        last_wan_ip.as_str()
+                    };
+                    if confirmed_logged_out {
+                        coord.log(&format!(
+                            "⚠️ [桥接巡检] 服务运行中 | 微信状态: 已退出登录(守卫暂停) | 轮询间隔: {}ms | 直连IP: {}",
+                            interval_ms, ip_lbl
+                        ));
+                    } else {
+                        let listening = coord.wechat_worker.is_listening.load(Ordering::Relaxed);
+                        coord.log(&format!(
+                            "💓 [桥接巡检] 服务持续运行中 | 微信监听: {} | 轮询间隔: {}ms | 直连IP: {}",
+                            if listening { "正常" } else { "异常" },
+                            interval_ms,
+                            ip_lbl
+                        ));
+                    }
+                }
+
+                // 4. Pause proactive & capture forensics on confirmed logout; resume on recovery
+                if confirmed_logged_out {
+                    if !logout_alerted {
+                        logout_alerted = true;
+                        coord.log(
+                            "⚠️ 检测到微信已退出登录（安全守卫模式已启用），已暂停自动发送与主动搭话，请在微信重新确认登录后自动恢复",
+                        );
+                    }
+                    if !forensics_captured {
+                        forensics_captured = true;
+                        let (summary, wan_opt) =
+                            coord.wechat_worker.collect_logout_forensics(&last_wan_ip);
+                        if let Some(ip) = wan_opt {
+                            last_wan_ip = ip;
+                        }
+                        coord.log(&format!("🔍 [掉线取证] {}", summary));
+                    }
+                    continue;
+                } else if !logged_out && (logout_alerted || forensics_captured) {
+                    logout_alerted = false;
+                    forensics_captured = false;
+                    coord.log("✅ 微信已恢复登录状态，自动恢复发送与主动搭话");
+                }
+
                 let sync_interval = if is_night { 1800.0 } else { 300.0 };
                 if now - last_sync >= sync_interval {
                     last_sync = now;

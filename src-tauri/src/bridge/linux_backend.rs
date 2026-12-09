@@ -885,6 +885,81 @@ fn extract_keys_via_pkexec(
     out
 }
 
+pub fn detect_wechat_proxy_env() -> Vec<(u32, Vec<String>)> {
+    let mut leaks = Vec::new();
+    for pid in find_linux_wechat_pids() {
+        if let Ok(raw) = fs::read(format!("/proc/{}/environ", pid)) {
+            let vars = crate::bridge::linux_ptrace::parse_proxy_env_blob(&raw);
+            if !vars.is_empty() {
+                leaks.push((pid, vars));
+            }
+        }
+    }
+    leaks
+}
+
+pub fn restart_wechat_clean_no_proxy() -> (bool, String) {
+    let Some(bin) = crate::bridge::linux_ptrace::locate_wechat_binary() else {
+        return (
+            false,
+            "未找到 Linux 微信主程序（如 /opt/wechat/wechat），请确认微信已安装".to_string(),
+        );
+    };
+    crate::bridge::linux_ptrace::stop_existing_wechat_gracefully();
+
+    use std::os::unix::process::CommandExt;
+    let mut cmd = Command::new(&bin);
+    for key in crate::bridge::linux_ptrace::PROXY_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    cmd.env("no_proxy", "*")
+        .env("NO_PROXY", "*")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    match cmd.spawn() {
+        Ok(child) => (
+            true,
+            format!(
+                "已无代理纯净重启微信 (PID: {}, {})，请在弹出的微信窗口点击「登录 / 进入微信」确认",
+                child.id(),
+                bin.display()
+            ),
+        ),
+        Err(e) => (false, format!("启动微信失败 ({}): {}", bin.display(), e)),
+    }
+}
+
+pub fn summarize_wechat_runtime_state() -> String {
+    let pids = find_linux_wechat_pids();
+    let win_desc = match find_x11_wechat_window() {
+        Some((_wid, title, w, h)) => format!("[{}] {}x{}", title, w, h),
+        None => "none".to_string(),
+    };
+    let leaks = detect_wechat_proxy_env();
+    let leak_desc = if leaks.is_empty() {
+        "none".to_string()
+    } else {
+        leaks
+            .iter()
+            .map(|(p, vs)| format!("PID {}:{}", p, vs.join(",")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    format!(
+        "pids={}, win={}, proxy_env={}",
+        pids.len(),
+        win_desc,
+        leak_desc
+    )
+}
+
 pub fn keep_system_awake() {
     let mut guard = INHIBIT_CHILD.lock().unwrap();
     if let Some(ref mut ch) = *guard {
@@ -893,20 +968,26 @@ pub fn keep_system_awake() {
         }
     }
     if which_exists("systemd-inhibit") {
-        if let Ok(child) = Command::new("systemd-inhibit")
-            .args([
-                "--what=idle",
-                "--who=agy-wechat-bridge",
-                "--why=Keep WeChat bridge online",
-                "--mode=block",
-                "sleep",
-                "infinity",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            *guard = Some(child);
+        for what in ["sleep:idle", "idle"] {
+            if let Ok(mut child) = Command::new("systemd-inhibit")
+                .args([
+                    &format!("--what={}", what),
+                    "--who=agy-wechat-bridge",
+                    "--why=Keep WeChat bridge online",
+                    "--mode=block",
+                    "sleep",
+                    "infinity",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                thread::sleep(Duration::from_millis(80));
+                if child.try_wait().ok().flatten().is_none() {
+                    *guard = Some(child);
+                    return;
+                }
+            }
         }
     }
 }
@@ -1234,8 +1315,20 @@ pub fn diagnose_environment(
     if pids.is_empty() {
         lines.push("✘ Linux 微信进程: 未运行 (请先启动原生 Linux 微信 4.x)".to_string());
     } else {
-        let s: Vec<String> = pids.into_iter().map(|p| p.to_string()).collect();
+        let s: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
         lines.push(format!("✔ Linux 微信进程: 运行中 (PID: {})", s.join(", ")));
+        let leaks = detect_wechat_proxy_env();
+        if leaks.is_empty() {
+            lines.push("✔ 微信进程网络隔离: 未携带代理环境变量（直连纯净）".to_string());
+        } else {
+            for (pid, vars) in leaks {
+                lines.push(format!(
+                    "⚠ 微信进程代理泄漏: PID {} 携带 {}（与国内直连混用易触发半夜风控掉登录，建议点击「纯净重启微信」）",
+                    pid,
+                    vars.join(", ")
+                ));
+            }
+        }
     }
     if let Some((wid, title, w, h)) = find_x11_wechat_window() {
         lines.push(format!("✔ 微信窗口: 已定位 [{}] (X11 WID={}, {}x{})", title, wid, w, h));

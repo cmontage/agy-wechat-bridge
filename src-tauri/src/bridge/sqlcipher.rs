@@ -1045,6 +1045,13 @@ pub struct WeChatDb {
     open_lock: Arc<Mutex<()>>,
 }
 
+pub fn is_numeric_message_shard(rel: &str) -> bool {
+    rel.strip_prefix("message/message_")
+        .and_then(|s| s.strip_suffix(".db"))
+        .map(|mid| !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
 impl WeChatDb {
     pub fn open(db_dir: PathBuf, key_store: WeChatKeyStore) -> anyhow::Result<Self> {
         let accounts = find_account_dirs(&db_dir);
@@ -1075,16 +1082,36 @@ impl WeChatDb {
             .to_string();
         let workdir = std::env::temp_dir().join("agy_rust_wechat_db").join(&wxid);
         let _ = fs::create_dir_all(&workdir);
+        // Clean stale temporary snapshot artifacts left over from killed processes
+        if let Ok(entries) = fs::read_dir(&workdir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.contains(".tmp.") {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+            }
+        }
         let db_files = collect_db_files(&best);
         let mut msg_shards: Vec<String> = db_files
             .keys()
-            .filter(|r| r.starts_with("message/message_") && r.ends_with(".db"))
+            .filter(|r| is_numeric_message_shard(r))
             .cloned()
             .collect();
         if msg_shards.is_empty() {
             msg_shards = db_files
                 .keys()
-                .filter(|r| r.contains("message") && r.ends_with(".db"))
+                .filter(|r| {
+                    r.contains("message")
+                        && r.ends_with(".db")
+                        && !r.contains("fts")
+                        && !r.contains("resource")
+                        && !r.contains("biz_message")
+                        && !r.contains("media")
+                        && !r.contains("weclaw")
+                })
                 .cloned()
                 .collect();
         }
@@ -1834,5 +1861,16 @@ mod tests {
             ks2.get_key_for_db("contact/contact.db"),
             Some((derived.to_vec(), false))
         );
+    }
+
+    #[test]
+    fn test_is_numeric_message_shard_excludes_fts_and_resource() {
+        assert!(is_numeric_message_shard("message/message_0.db"));
+        assert!(is_numeric_message_shard("message/message_12.db"));
+        assert!(!is_numeric_message_shard("message/message_fts.db"));
+        assert!(!is_numeric_message_shard("message/message_resource.db"));
+        assert!(!is_numeric_message_shard("message/biz_message_0.db"));
+        assert!(!is_numeric_message_shard("message/media_0.db"));
+        assert!(!is_numeric_message_shard("message/weclaw.db"));
     }
 }

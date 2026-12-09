@@ -395,6 +395,7 @@ fn main() {
             commands::test_agy_cli,
             commands::import_sqlcipher_keys,
             commands::extract_sqlcipher_keys,
+            commands::restart_wechat_clean,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

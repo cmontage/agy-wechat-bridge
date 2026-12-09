@@ -165,6 +165,7 @@ export const api = {
     invoke<ActionResult>("import_sqlcipher_keys", { rawText }),
   extractSqlcipherKeys: (allowRestartWechat = false) =>
     invoke<ExtractKeyResult>("extract_sqlcipher_keys", { allowRestartWechat }),
+  restartWechatClean: () => invoke<ActionResult>("restart_wechat_clean"),
 };
 
 export async function copyTextSafe(text: string): Promise<boolean> {

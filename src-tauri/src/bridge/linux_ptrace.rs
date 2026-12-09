@@ -4,6 +4,43 @@ use std::path::Path;
 
 const WCDB_CIPHER_MARKER: &[u8] = b"com.Tencent.WCDB.Config.Cipher\0";
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const PROXY_ENV_KEYS: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "ftp_proxy",
+    "FTP_PROXY",
+    "socks_proxy",
+    "SOCKS_PROXY",
+];
+
+/// Parses NUL-delimited `/proc/<pid>/environ` bytes and returns sorted non-empty
+/// proxy `KEY=VALUE` entries matching `PROXY_ENV_KEYS`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_proxy_env_blob(raw: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for part in raw.split(|&b| b == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(part);
+        if let Some((k, v)) = line.split_once('=') {
+            let kt = k.trim();
+            let vt = v.trim();
+            if !vt.is_empty() && PROXY_ENV_KEYS.iter().any(|pk| pk.eq_ignore_ascii_case(kt)) {
+                found.push(format!("{}={}", kt, vt));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LoadSegment {
     p_flags: u32,
@@ -252,7 +289,7 @@ mod linux_impl {
         None
     }
 
-    fn stop_existing_wechat_gracefully() {
+    pub(crate) fn stop_existing_wechat_gracefully() {
         let self_pid = std::process::id();
         let pids: Vec<u32> = find_linux_wechat_pids()
             .into_iter()
@@ -474,7 +511,12 @@ mod linux_impl {
         stop_existing_wechat_gracefully();
 
         let mut cmd = Command::new(wechat_bin);
-        cmd.stdin(Stdio::null())
+        for key in PROXY_ENV_KEYS {
+            cmd.env_remove(key);
+        }
+        cmd.env("no_proxy", "*")
+            .env("NO_PROXY", "*")
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         unsafe {
@@ -732,7 +774,9 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{capture_passphrase_via_ptrace, locate_wechat_binary};
+pub use linux_impl::{
+    capture_passphrase_via_ptrace, locate_wechat_binary, stop_existing_wechat_gracefully,
+};
 
 #[cfg(test)]
 mod tests {
@@ -793,5 +837,19 @@ mod tests {
         let hook_off = find_wcdb_cipher_hook_offset_from_bytes(&elf).unwrap();
         // Relative to min_vaddr (0x1000): 0x1020 - 0x1000 = 0x20
         assert_eq!(hook_off, 0x20);
+    }
+
+    #[test]
+    fn test_parse_proxy_env_blob() {
+        let blob = b"DISPLAY=:10.0\0http_proxy=http://127.0.0.1:7890\0https_proxy=http://127.0.0.1:7890\0ALL_PROXY=socks5://127.0.0.1:7890\0empty_proxy=\0no_proxy=*\0LANG=zh_CN.UTF-8\0";
+        let got = parse_proxy_env_blob(blob);
+        assert_eq!(
+            got,
+            vec![
+                "ALL_PROXY=socks5://127.0.0.1:7890".to_string(),
+                "http_proxy=http://127.0.0.1:7890".to_string(),
+                "https_proxy=http://127.0.0.1:7890".to_string(),
+            ]
+        );
     }
 }

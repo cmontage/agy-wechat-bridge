@@ -437,6 +437,26 @@ pub fn send_message(chat_name: &str, text: &str, images: &[String]) -> (bool, St
     (true, String::new())
 }
 
+pub fn detect_wechat_proxy_env() -> Vec<(u32, Vec<String>)> {
+    Vec::new()
+}
+
+pub fn restart_wechat_clean_no_proxy() -> (bool, String) {
+    (
+        false,
+        "Windows 请在微信设置中确认未使用海外代理后手动重启微信".to_string(),
+    )
+}
+
+pub fn summarize_wechat_runtime_state() -> String {
+    let pids = find_weixin_pids();
+    let win_desc = match find_wechat_window() {
+        Some((_hwnd, title, w, h)) => format!("[{}] {}x{}", title, w, h),
+        None => "none".to_string(),
+    };
+    format!("pids={}, win={}", pids.len(), win_desc)
+}
+
 pub fn diagnose_environment(
     db_ok: bool,
     wxid: &str,

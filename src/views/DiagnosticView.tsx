@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Terminal, Send, KeyRound, Search, Sparkles, Copy, Check } from "lucide-react";
+import { Terminal, Send, KeyRound, Search, Sparkles, Copy, Check, RotateCcw } from "lucide-react";
 import { api, PlatformInfo, copyTextSafe } from "../api";
 
 export function DiagnosticView() {
@@ -13,6 +13,8 @@ export function DiagnosticView() {
   const [busyCheck, setBusyCheck] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [busyExtract, setBusyExtract] = useState(false);
+  const [busyRestartWechat, setBusyRestartWechat] = useState(false);
+  const [confirmCleanRestart, setConfirmCleanRestart] = useState(false);
   const [confirmRestartPrompt, setConfirmRestartPrompt] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [sendTarget, setSendTarget] = useState("文件传输助手");
@@ -138,6 +140,22 @@ export function DiagnosticView() {
     }
   };
 
+  const handleCleanRestartWechat = async () => {
+    if (busyRestartWechat) return;
+    setBusyRestartWechat(true);
+    setConfirmCleanRestart(false);
+    setActionNotice({ ok: true, text: "正在关闭现有微信并以无代理纯净环境重启..." });
+    try {
+      const res = await api.restartWechatClean();
+      setActionNotice({ ok: res.ok, text: res.message });
+      await runCheck();
+    } catch (e) {
+      setActionNotice({ ok: false, text: `纯净重启失败: ${String(e)}` });
+    } finally {
+      setBusyRestartWechat(false);
+    }
+  };
+
   const handleSendTest = async () => {
     try {
       const res = await api.testSendWechat(sendTarget.trim(), sendContent.trim());
@@ -219,8 +237,42 @@ export function DiagnosticView() {
                 >
                   {busyCheck ? "检测中..." : "运行环境自检"}
                 </button>
+                {platform?.os_name === "linux" && (
+                  <button
+                    onClick={() => setConfirmCleanRestart((v) => !v)}
+                    disabled={busyRestartWechat || busyExtract}
+                    className="btn-glass px-3 py-1.5 text-xs flex items-center gap-1 disabled:opacity-50"
+                    title="剥离 http_proxy / https_proxy / all_proxy 后重启微信，防止跨境双 IP 风控掉登录"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {busyRestartWechat ? "重启中..." : "纯净重启微信"}
+                  </button>
+                )}
               </div>
             </div>
+            {confirmCleanRestart && (
+              <div className="rounded-xl border border-[#e4b863]/40 bg-[#e4b863]/10 p-3 flex flex-col gap-2 text-xs text-amber-100">
+                <div className="leading-relaxed">
+                  将以无代理纯净环境重启微信（剥离 7890 等代理环境变量，不影响 AGY CLI 代理）。重启后请在微信窗口点击「登录 / 进入微信」并在手机确认。
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    onClick={() => setConfirmCleanRestart(false)}
+                    disabled={busyRestartWechat}
+                    className="btn-glass px-3 py-1 text-xs"
+                  >
+                    取消
+                  </button>
+                  <button
+                    onClick={handleCleanRestartWechat}
+                    disabled={busyRestartWechat}
+                    className="btn-glass border-[#e4b863]/60 text-[#e4b863] px-3 py-1 text-xs font-medium"
+                  >
+                    确认纯净重启微信
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="text-xs text-[#7c9cc4] whitespace-pre-wrap leading-relaxed bg-[#060a13]/60 rounded-xl p-3 border border-white/10 select-text cursor-text">
               {envLines.join("\n")}
             </div>

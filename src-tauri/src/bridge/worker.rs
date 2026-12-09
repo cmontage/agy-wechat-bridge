@@ -5,6 +5,7 @@ use crate::bridge::sqlcipher::{
     spawn_listener, ChatItem, WeChatDb, WeChatKeyStore, WeChatMessage,
 };
 use crate::core::config_manager::ConfigManager;
+use chrono::{Local, Timelike};
 use rand::Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -427,6 +428,72 @@ impl WeChatWorker {
     pub fn is_wechat_logged_out(&self) -> bool {
         let age = (now_ts() - *self.last_message_time.lock().unwrap()).max(0.0);
         os_backend::is_wechat_logged_out(age, self.is_connected.load(Ordering::Relaxed))
+    }
+
+    pub fn detect_wechat_proxy_env(&self) -> Vec<(u32, Vec<String>)> {
+        os_backend::detect_wechat_proxy_env()
+    }
+
+    pub fn restart_wechat_clean(&self) -> (bool, String) {
+        self.stop_listener();
+        self.is_connected.store(false, Ordering::Relaxed);
+        os_backend::restart_wechat_clean_no_proxy()
+    }
+
+    pub fn update_listener_interval(&self, logged_out: bool) -> u64 {
+        let idle = (now_ts() - *self.last_message_time.lock().unwrap()).max(0.0);
+        let cur_hour = Local::now().hour();
+        let target_ms: u64 = if logged_out {
+            5000
+        } else if idle >= 600.0 || ((1..7).contains(&cur_hour) && idle >= 120.0) {
+            3000
+        } else if idle >= 120.0 {
+            1200
+        } else {
+            500
+        };
+        *self.interval_ms.lock().unwrap() = target_ms;
+        target_ms
+    }
+
+    pub fn probe_direct_wan_ip(&self) -> Option<String> {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(4))
+            .user_agent("agy-wechat-bridge/2.1")
+            .build()
+            .ok()?;
+        for url in [
+            "https://4.ipw.cn",
+            "https://api.ipify.org",
+            "https://ifconfig.me/ip",
+        ] {
+            if let Ok(resp) = client.get(url).send() {
+                if resp.status().is_success() {
+                    if let Ok(txt) = resp.text() {
+                        let ip_str = txt.trim();
+                        if ip_str.parse::<std::net::IpAddr>().is_ok() {
+                            return Some(ip_str.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn collect_logout_forensics(&self, prev_wan_ip: &str) -> (String, Option<String>) {
+        let wan_opt = self.probe_direct_wan_ip();
+        let wan_desc = match (&wan_opt, prev_wan_ip.is_empty()) {
+            (Some(ip), false) if ip != prev_wan_ip => {
+                format!("{} (CHANGED from {})", ip, prev_wan_ip)
+            }
+            (Some(ip), _) => ip.clone(),
+            (None, _) => "unreachable".to_string(),
+        };
+        let rt_state = os_backend::summarize_wechat_runtime_state();
+        let summary = format!("直连公网IP={}, {}", wan_desc, rt_state);
+        (summary, wan_opt)
     }
 
     pub fn send_message(&self, chat_name: &str, text: &str, images: &[String]) -> (bool, String) {

@@ -423,3 +423,14 @@ pub async fn extract_sqlcipher_keys(
     .await
     .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub async fn restart_wechat_clean(state: tauri::State<'_, AppState>) -> Result<ActionResult, String> {
+    let coord = state.coordinator.clone();
+    tokio::task::spawn_blocking(move || {
+        let (ok, message) = coord.wechat_worker.restart_wechat_clean();
+        ActionResult { ok, message }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}

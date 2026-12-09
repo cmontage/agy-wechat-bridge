@@ -253,7 +253,7 @@ export function DiagnosticView() {
             {confirmCleanRestart && (
               <div className="rounded-xl border border-[#e4b863]/40 bg-[#e4b863]/10 p-3 flex flex-col gap-2 text-xs text-amber-100">
                 <div className="leading-relaxed">
-                  将以无代理纯净环境重启微信（剥离 7890 等代理环境变量，不影响 AGY CLI 代理）。重启后请在微信窗口点击「登录 / 进入微信」并在手机确认。
+                  将以无代理纯净环境重启微信（剥离 7890 等代理环境变量，不影响 AGY CLI 代理）。若桥接服务正在运行，将自动同步停止；重启后请在微信窗口点击「登录 / 进入微信」并在手机确认，完成后请重新启动桥接。
                 </div>
                 <div className="flex items-center justify-end gap-2">
                   <button

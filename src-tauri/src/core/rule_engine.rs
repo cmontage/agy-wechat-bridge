@@ -161,6 +161,19 @@ impl RuleEngine {
         false
     }
 
+    pub fn is_group_whitelisted(&self, chat_id: &str, chat_name: &str) -> bool {
+        let active_groups = self.config_mgr.get_string_list("group_chat", "active_groups");
+        if active_groups.is_empty() {
+            return false;
+        }
+        let cid = chat_id.trim();
+        let cname = chat_name.trim();
+        active_groups.iter().any(|g| {
+            let gt = g.trim();
+            !gt.is_empty() && (gt == cid || (!cname.is_empty() && gt == cname))
+        })
+    }
+
     pub fn is_group_trigger_match(
         raw_content: &str,
         clean_content: &str,
@@ -227,7 +240,7 @@ impl RuleEngine {
         let whitelist = self
             .config_mgr
             .get_string_list("permissions", "inbound_whitelist");
-        if !whitelist.is_empty() && !is_master {
+        if !is_group && !whitelist.is_empty() && !is_master {
             let allowed = whitelist.iter().any(|w| {
                 let wt = w.trim();
                 !wt.is_empty()
@@ -239,7 +252,7 @@ impl RuleEngine {
             if !allowed {
                 return EvalDecision {
                     should_reply: false,
-                    reason: "未在入站白名单内".to_string(),
+                    reason: "未在私聊入站白名单内".to_string(),
                     is_master,
                     is_new_session_cmd: false,
                 };
@@ -258,15 +271,10 @@ impl RuleEngine {
         }
 
         if is_group {
-            let active_groups = self.config_mgr.get_string_list("group_chat", "active_groups");
-            if !active_groups.is_empty()
-                && !active_groups
-                    .iter()
-                    .any(|g| g.trim() == chat_id || g.trim() == chat_name)
-            {
+            if !self.is_group_whitelisted(chat_id, chat_name) {
                 return EvalDecision {
                     should_reply: false,
-                    reason: "该群聊未启用自动回复".to_string(),
+                    reason: "该群聊未加入识别白名单".to_string(),
                     is_master,
                     is_new_session_cmd: false,
                 };
@@ -358,6 +366,101 @@ mod tests {
         let names = vec!["AGY".to_string(), "小皇".to_string()];
         assert!(!RuleEngine::is_group_trigger_match("pagy", "pagy", &names, false, false).0);
         assert!(RuleEngine::is_group_trigger_match("hello AGY!", "hello AGY!", &names, false, false).0);
+        runtime_paths::set_data_dir_override(None);
+    }
+
+    #[test]
+    fn test_group_whitelist_default_deny_and_private_decoupling() {
+        let _guard = runtime_paths::TEST_DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().to_string_lossy().to_string();
+        runtime_paths::set_data_dir_override(Some(&p));
+        let cm = ConfigManager::load_default();
+        let sm = SessionManager::load_default();
+        let re = RuleEngine::new(cm.clone(), sm);
+
+        // 1. Default empty active_groups => deny all groups
+        assert!(!re.is_group_whitelisted("47306937811@chatroom", "测试群"));
+        let deny_empty = re.evaluate_message(
+            "47306937811@chatroom",
+            "测试群",
+            "wxid_other",
+            "群友",
+            "群友",
+            "@AGY hi",
+            "@AGY hi",
+            true,
+            &["AGY".to_string()],
+            false,
+            false,
+        );
+        assert!(!deny_empty.should_reply);
+
+        // 2. Private inbound_whitelist only applies to private chats and does not block whitelisted groups
+        cm.set_value(
+            "permissions",
+            "inbound_whitelist",
+            serde_json::json!(["wxid_friend_only"]),
+            false,
+        );
+        cm.set_value(
+            "group_chat",
+            "active_groups",
+            serde_json::json!(["47306937811@chatroom", "旧群名"]),
+            false,
+        );
+
+        assert!(re.is_group_whitelisted("47306937811@chatroom", "改名后的群"));
+        assert!(re.is_group_whitelisted("99999@chatroom", "旧群名"));
+        assert!(!re.is_group_whitelisted("88888@chatroom", "未选群"));
+
+        let allow_group = re.evaluate_message(
+            "47306937811@chatroom",
+            "改名后的群",
+            "wxid_stranger_in_group",
+            "路人甲",
+            "路人甲",
+            "@AGY 看看",
+            "@AGY 看看",
+            true,
+            &["AGY".to_string()],
+            false,
+            false,
+        );
+        assert!(allow_group.should_reply);
+
+        let deny_private = re.evaluate_message(
+            "wxid_not_whitelisted",
+            "陌生人",
+            "wxid_not_whitelisted",
+            "陌生人",
+            "陌生人",
+            "你好",
+            "你好",
+            false,
+            &["AGY".to_string()],
+            false,
+            false,
+        );
+        assert!(!deny_private.should_reply);
+
+        let allow_private = re.evaluate_message(
+            "wxid_friend_only",
+            "好友",
+            "wxid_friend_only",
+            "好友",
+            "好友",
+            "你好",
+            "你好",
+            false,
+            &["AGY".to_string()],
+            false,
+            false,
+        );
+        assert!(allow_private.should_reply);
+
         runtime_paths::set_data_dir_override(None);
     }
 }

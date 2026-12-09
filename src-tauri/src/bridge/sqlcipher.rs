@@ -766,11 +766,13 @@ fn read_wal_frames(wal_path: &Path) -> HashMap<usize, Vec<u8>> {
     let salt1 = &hdr[16..20];
     let salt2 = &hdr[20..24];
     let mut fh = [0u8; 24];
+    let mut pending: Vec<(usize, Vec<u8>)> = Vec::new();
     loop {
         if f.read_exact(&mut fh).is_err() {
             break;
         }
         let pgno = u32::from_be_bytes([fh[0], fh[1], fh[2], fh[3]]) as usize;
+        let db_size = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]);
         let mut page = vec![0u8; PAGE_SZ];
         if f.read_exact(&mut page).is_err() {
             break;
@@ -779,7 +781,13 @@ fn read_wal_frames(wal_path: &Path) -> HashMap<usize, Vec<u8>> {
             break;
         }
         if pgno >= 1 {
-            frames.insert(pgno, page);
+            pending.push((pgno, page));
+        }
+        // Only apply WAL frames once their transaction commit marker (db_size > 0) is reached
+        if db_size > 0 {
+            for (p, data) in pending.drain(..) {
+                frames.insert(p, data);
+            }
         }
     }
     frames
@@ -1045,6 +1053,23 @@ pub struct WeChatDb {
     open_lock: Arc<Mutex<()>>,
 }
 
+/// Normalize Linux/Windows WeChat 4.x account directory names such as
+/// `wxid_bkqhqgia26m522_9c5d` by stripping the trailing `_<4 hex chars>` suffix.
+pub fn normalize_account_wxid(dir_name: &str) -> String {
+    let trimmed = dir_name.trim();
+    if trimmed.starts_with("wxid_") {
+        if let Some((base, suffix)) = trimmed.rsplit_once('_') {
+            if base.len() > "wxid_".len()
+                && suffix.len() == 4
+                && suffix.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return base.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 pub fn is_numeric_message_shard(rel: &str) -> bool {
     rel.strip_prefix("message/message_")
         .and_then(|s| s.strip_suffix(".db"))
@@ -1075,12 +1100,15 @@ impl WeChatDb {
                 best = acc.clone();
             }
         }
-        let wxid = best
+        let raw_dir_name = best
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string();
-        let workdir = std::env::temp_dir().join("agy_rust_wechat_db").join(&wxid);
+        let wxid = normalize_account_wxid(&raw_dir_name);
+        let workdir = std::env::temp_dir()
+            .join("agy_rust_wechat_db")
+            .join(&raw_dir_name);
         let _ = fs::create_dir_all(&workdir);
         // Clean stale temporary snapshot artifacts left over from killed processes
         if let Ok(entries) = fs::read_dir(&workdir) {
@@ -1186,20 +1214,35 @@ impl WeChatDb {
         let Some(c) = self.open_conn("contact/contact.db") else {
             return String::new();
         };
-        c.query_row(
-            "SELECT nick_name, remark FROM contact WHERE username = ?",
-            [&self.wxid],
-            |r| {
-                let n: Option<String> = r.get(0)?;
-                let rm: Option<String> = r.get(1)?;
-                Ok(n.filter(|s| !s.trim().is_empty())
-                    .or(rm)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string())
-            },
-        )
-        .unwrap_or_default()
+        let raw_dir_name = self
+            .account_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        for cand in [self.wxid.as_str(), raw_dir_name.as_str()] {
+            if cand.is_empty() {
+                continue;
+            }
+            if let Ok(nick) = c.query_row(
+                "SELECT nick_name, remark FROM contact WHERE username = ?",
+                [cand],
+                |r| {
+                    let n: Option<String> = r.get(0)?;
+                    let rm: Option<String> = r.get(1)?;
+                    Ok(n.filter(|s| !s.trim().is_empty())
+                        .or(rm)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string())
+                },
+            ) {
+                if !nick.is_empty() {
+                    return nick;
+                }
+            }
+        }
+        String::new()
     }
 
     pub fn get_nickname(&self, username: &str) -> String {
@@ -1237,37 +1280,160 @@ impl WeChatDb {
     }
 
     pub fn get_available_groups(&self) -> Vec<ChatItem> {
-        let Some(c) = self.open_conn("contact/contact.db") else {
-            return vec![];
-        };
-        let mut stmt = match c.prepare(
-            "SELECT username, nick_name, remark FROM contact WHERE username LIKE '%@chatroom'",
-        ) {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let nick: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
-            let remark: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-            let name = if !remark.trim().is_empty() {
-                remark.trim().to_string()
-            } else if !nick.trim().is_empty() {
-                nick.trim().to_string()
-            } else {
-                id.clone()
+        let mut map: HashMap<String, (ChatItem, i64)> = HashMap::new();
+
+        // 1. Saved group contacts & chat_room entries from contact.db
+        if let Some(c) = self.open_conn("contact/contact.db") {
+            if let Ok(mut stmt) = c.prepare(
+                "SELECT username, nick_name, remark FROM contact WHERE username LIKE '%@chatroom'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    let nick: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+                    let remark: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                    let name = if !remark.trim().is_empty() {
+                        remark.trim().to_string()
+                    } else if !nick.trim().is_empty() {
+                        nick.trim().to_string()
+                    } else {
+                        id.clone()
+                    };
+                    Ok(ChatItem {
+                        id,
+                        name,
+                        nickname: nick,
+                        remark,
+                        member_count: 0,
+                        chat_type: "group".to_string(),
+                    })
+                }) {
+                    for item in rows.flatten() {
+                        if !item.id.is_empty() {
+                            map.insert(item.id.clone(), (item, 0));
+                        }
+                    }
+                }
+            }
+            if let Ok(mut stmt) =
+                c.prepare("SELECT username FROM chat_room WHERE username LIKE '%@chatroom'")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        if !id.is_empty() {
+                            map.entry(id.clone()).or_insert_with(|| {
+                                (
+                                    ChatItem {
+                                        id: id.clone(),
+                                        name: id,
+                                        nickname: String::new(),
+                                        remark: String::new(),
+                                        member_count: 0,
+                                        chat_type: "group".to_string(),
+                                    },
+                                    0,
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Unsaved & recent groups from session.db (SessionTable / session)
+        if let Some(sc) = self.open_conn("session/session.db") {
+            for tbl in ["SessionTable", "session"] {
+                let sql = format!(
+                    "SELECT username, last_timestamp FROM {} WHERE username LIKE '%@chatroom'",
+                    tbl
+                );
+                if let Ok(mut stmt) = sc.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        ))
+                    }) {
+                        for (id, ts) in rows.flatten() {
+                            if id.is_empty() {
+                                continue;
+                            }
+                            let entry = map.entry(id.clone()).or_insert_with(|| {
+                                (
+                                    ChatItem {
+                                        id: id.clone(),
+                                        name: id,
+                                        nickname: String::new(),
+                                        remark: String::new(),
+                                        member_count: 0,
+                                        chat_type: "group".to_string(),
+                                    },
+                                    0,
+                                )
+                            });
+                            if ts > entry.1 {
+                                entry.1 = ts;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Groups discovered in message shards (Name2Id + Msg_* latest create_time fallback)
+        for shard in &self.msg_shards {
+            let Some(mc) = self.open_conn(shard) else {
+                continue;
             };
-            Ok(ChatItem {
-                id,
-                name,
-                nickname: nick,
-                remark,
-                member_count: 0,
-                chat_type: "group".to_string(),
-            })
-        })
-        .map(|it| it.flatten().collect())
-        .unwrap_or_default()
+            if let Ok(mut stmt) =
+                mc.prepare("SELECT user_name FROM Name2Id WHERE user_name LIKE '%@chatroom'")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        if !id.is_empty() {
+                            map.entry(id.clone()).or_insert_with(|| {
+                                (
+                                    ChatItem {
+                                        id: id.clone(),
+                                        name: id,
+                                        nickname: String::new(),
+                                        remark: String::new(),
+                                        member_count: 0,
+                                        chat_type: "group".to_string(),
+                                    },
+                                    0,
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+            let msg_tables = Self::list_msg_tables(&mc);
+            for (id, (_, ts)) in map.iter_mut() {
+                if *ts > 0 {
+                    continue;
+                }
+                let tbl = Self::msg_table_for_username(id);
+                if msg_tables.iter().any(|t| t == &tbl) {
+                    let sql = format!("SELECT MAX(create_time) FROM {}", tbl);
+                    if let Ok(max_ts) = mc.query_row(&sql, [], |r| r.get::<_, Option<f64>>(0)) {
+                        if let Some(t) = max_ts {
+                            *ts = (t as i64).max(*ts);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut items: Vec<(ChatItem, i64)> = map.into_values().collect();
+        items.sort_by(|(a, ta), (b, tb)| {
+            let a_named = a.name != a.id;
+            let b_named = b.name != b.id;
+            tb.cmp(ta)
+                .then_with(|| b_named.cmp(&a_named))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        items.into_iter().map(|(item, _)| item).collect()
     }
 
     pub fn get_available_contacts(&self) -> Vec<ChatItem> {
@@ -1521,6 +1687,15 @@ impl WeChatDb {
             let Some(c) = self.open_conn(shard) else {
                 continue;
             };
+            if let Ok(mut nstmt) = c.prepare("SELECT user_name FROM Name2Id") {
+                if let Ok(nrows) = nstmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for u in nrows.flatten() {
+                        if !u.is_empty() {
+                            hash_to_user.insert(Self::msg_table_for_username(&u), u);
+                        }
+                    }
+                }
+            }
             for tbl in Self::list_msg_tables(&c) {
                 let uname = hash_to_user.get(&tbl).cloned().unwrap_or_else(|| tbl.clone());
                 let (last_ct, last_seq) = watermarks.get(&tbl).copied().unwrap_or((0.0, 0));
@@ -1872,5 +2047,110 @@ mod tests {
         assert!(!is_numeric_message_shard("message/biz_message_0.db"));
         assert!(!is_numeric_message_shard("message/media_0.db"));
         assert!(!is_numeric_message_shard("message/weclaw.db"));
+    }
+
+    #[test]
+    fn test_normalize_account_wxid() {
+        assert_eq!(
+            normalize_account_wxid("wxid_bkqhqgia26m522_9c5d"),
+            "wxid_bkqhqgia26m522"
+        );
+        assert_eq!(
+            normalize_account_wxid("wxid_bkqhqgia26m522"),
+            "wxid_bkqhqgia26m522"
+        );
+        assert_eq!(normalize_account_wxid("custom_account"), "custom_account");
+    }
+
+    #[test]
+    fn test_read_wal_frames_ignores_uncommitted_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wal_path = tmp.path().join("test.db-wal");
+        let mut raw = Vec::new();
+        // 32-byte WAL header: magic=0x377F0682, fmt=3007000, pgsz=4096, ck=1, salt1=1..4, salt2=5..8
+        raw.extend_from_slice(&0x377F0682u32.to_be_bytes());
+        raw.extend_from_slice(&3007000u32.to_be_bytes());
+        raw.extend_from_slice(&(PAGE_SZ as u32).to_be_bytes());
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        let salt1 = [0x11u8, 0x22, 0x33, 0x44];
+        let salt2 = [0x55u8, 0x66, 0x77, 0x88];
+        raw.extend_from_slice(&salt1);
+        raw.extend_from_slice(&salt2);
+        raw.extend_from_slice(&[0u8; 8]); // checksum placeholder
+
+        // Frame 1: committed (pgno=2, db_size=2)
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        raw.extend_from_slice(&salt1);
+        raw.extend_from_slice(&salt2);
+        raw.extend_from_slice(&[0u8; 8]);
+        raw.extend_from_slice(&vec![0xAAu8; PAGE_SZ]);
+
+        // Frame 2: uncommitted tail (pgno=3, db_size=0)
+        raw.extend_from_slice(&3u32.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&salt1);
+        raw.extend_from_slice(&salt2);
+        raw.extend_from_slice(&[0u8; 8]);
+        raw.extend_from_slice(&vec![0xBBu8; PAGE_SZ]);
+
+        fs::write(&wal_path, raw).unwrap();
+        let frames = read_wal_frames(&wal_path);
+        assert!(frames.contains_key(&2), "committed page 2 should be retained");
+        assert!(!frames.contains_key(&3), "uncommitted page 3 should be ignored");
+    }
+
+    #[test]
+    fn test_get_available_groups_merges_contact_session_and_name2id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_root = tmp.path().join("xwechat_files");
+        let acc = db_root.join("wxid_abc123_9c5d");
+        let storage = acc.join("db_storage");
+        fs::create_dir_all(storage.join("contact")).unwrap();
+        fs::create_dir_all(storage.join("session")).unwrap();
+        fs::create_dir_all(storage.join("message")).unwrap();
+
+        {
+            let c = Connection::open(storage.join("contact").join("contact.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE contact (username TEXT PRIMARY KEY, nick_name TEXT, remark TEXT);
+                 CREATE TABLE chat_room (username TEXT PRIMARY KEY, ext_buffer BLOB);
+                 INSERT INTO contact VALUES ('wxid_abc123', 'SelfNick', '');
+                 INSERT INTO contact VALUES ('111@chatroom', '已保存旧群', '');",
+            )
+            .unwrap();
+        }
+        {
+            let s = Connection::open(storage.join("session").join("session.db")).unwrap();
+            s.execute_batch(
+                "CREATE TABLE SessionTable (username TEXT PRIMARY KEY, last_timestamp INTEGER);
+                 INSERT INTO SessionTable VALUES ('111@chatroom', 1000);
+                 INSERT INTO SessionTable VALUES ('222@chatroom', 2000);",
+            )
+            .unwrap();
+        }
+        {
+            let m = Connection::open(storage.join("message").join("message_0.db")).unwrap();
+            let tbl3 = WeChatDb::msg_table_for_username("333@chatroom");
+            m.execute_batch(&format!(
+                "CREATE TABLE Name2Id (user_name TEXT PRIMARY KEY);
+                 INSERT INTO Name2Id VALUES ('333@chatroom');
+                 CREATE TABLE {} (local_id INTEGER PRIMARY KEY, create_time REAL);",
+                tbl3
+            ))
+            .unwrap();
+            m.execute(&format!("INSERT INTO {} VALUES (1, 3000)", tbl3), [])
+                .unwrap();
+        }
+
+        let ks = WeChatKeyStore::new(tmp.path().join("keys.json"));
+        let db = WeChatDb::open(db_root, ks).unwrap();
+        assert_eq!(db.wxid, "wxid_abc123");
+        assert_eq!(db.get_self_nickname(), "SelfNick");
+
+        let groups = db.get_available_groups();
+        let ids: Vec<&str> = groups.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, vec!["333@chatroom", "222@chatroom", "111@chatroom"]);
+        assert_eq!(groups[2].name, "已保存旧群");
     }
 }

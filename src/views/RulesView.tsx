@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Save, UserPlus } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Save, UserPlus, Users, X, ChevronDown, ChevronRight } from "lucide-react";
 import { api, ChatItem } from "../api";
 import { ChatPickerModal } from "../components/ChatPickerModal";
 
@@ -11,6 +11,8 @@ export function RulesView() {
 
   const [aliases, setAliases] = useState("");
   const [activeGroups, setActiveGroups] = useState("");
+  const [showManualGroups, setShowManualGroups] = useState(false);
+  const [knownChats, setKnownChats] = useState<ChatItem[]>([]);
   const [ctxCount, setCtxCount] = useState(6);
   const [replyInterval, setReplyInterval] = useState(30);
   const [maxPerHour, setMaxPerHour] = useState(6);
@@ -60,6 +62,7 @@ export function RulesView() {
       setMemeEnabled(m.enabled ?? true);
       setMemeProb(m.send_probability ?? 35);
     });
+    api.listWechatChats().then(setKnownChats).catch(() => {});
   }, []);
 
   const splitLines = (s: string) =>
@@ -67,6 +70,26 @@ export function RulesView() {
       .split(/[\n,，]+/)
       .map((x) => x.trim())
       .filter(Boolean);
+
+  const knownGroupsMap = useMemo(() => {
+    const map = new Map<string, ChatItem>();
+    for (const c of knownChats) {
+      if (c.type === "group") {
+        map.set(c.id, c);
+      }
+    }
+    return map;
+  }, [knownChats]);
+
+  const activeGroupEntries = useMemo(() => splitLines(activeGroups), [activeGroups]);
+
+  const removeGroupEntry = (target: string) => {
+    setActiveGroups((prev) =>
+      splitLines(prev)
+        .filter((x) => x !== target)
+        .join("\n")
+    );
+  };
 
   const handleSave = async () => {
     if (saving) return;
@@ -122,13 +145,35 @@ export function RulesView() {
   };
 
   const appendPicked = (items: ChatItem[]) => {
-    const ids = items.map((i) => (pickerTarget === "groups" ? i.name || i.id : i.id));
+    if (pickerTarget === "groups") {
+      // Refresh known group metadata if listWechatChats was fetched inside the modal
+      setKnownChats((prev) => {
+        const byId = new Map(prev.map((c) => [c.id, c]));
+        for (const item of items) byId.set(item.id, item);
+        return Array.from(byId.values());
+      });
+      const pickedIds = items.map((i) => i.id);
+      const knownIdOrName = new Set<string>();
+      for (const c of knownChats) {
+        if (c.type === "group") {
+          knownIdOrName.add(c.id);
+          if (c.name) knownIdOrName.add(c.name);
+        }
+      }
+      for (const item of items) {
+        knownIdOrName.add(item.id);
+        if (item.name) knownIdOrName.add(item.name);
+      }
+      // Preserve any custom manual entries not in knownChats while replacing known picker selections
+      const manualCustom = splitLines(activeGroups).filter((entry) => !knownIdOrName.has(entry));
+      setActiveGroups(Array.from(new Set([...pickedIds, ...manualCustom])).join("\n"));
+      return;
+    }
+    const ids = items.map((i) => i.id);
     if (pickerTarget === "masters") {
       setMasters((prev) => Array.from(new Set([...splitLines(prev), ...ids])).join("\n"));
     } else if (pickerTarget === "whitelist") {
       setWhitelist((prev) => Array.from(new Set([...splitLines(prev), ...ids])).join("\n"));
-    } else if (pickerTarget === "groups") {
-      setActiveGroups((prev) => Array.from(new Set([...splitLines(prev), ...ids])).join("\n"));
     }
   };
 
@@ -175,8 +220,10 @@ export function RulesView() {
             className="glass-input p-3 text-xs font-mono"
           />
           <div className="flex items-center justify-between">
-            <label className="text-xs text-[#7c9cc4]">入站白名单（留空表示不限制）</label>
-            <button onClick={() => setPickerTarget("whitelist")} className="btn-glass px-2.5 py-1 text-xs">
+            <label className="text-xs text-[#7c9cc4]">
+              私聊入站白名单（留空不限制私聊；群聊由右侧白名单独立管控）
+            </label>
+            <button onClick={() => setPickerTarget("whitelist")} className="btn-glass px-2.5 py-1 text-xs shrink-0">
               + 选取
             </button>
           </div>
@@ -208,8 +255,8 @@ export function RulesView() {
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-white">群聊策略、表情包与每日日记</h2>
             <button onClick={() => setPickerTarget("groups")} className="btn-glass px-3 py-1.5 text-xs flex items-center gap-1.5">
-              <UserPlus className="w-3.5 h-3.5" />
-              选取活跃群
+              <Users className="w-3.5 h-3.5" />
+              选取白名单群聊
             </button>
           </div>
           <label className="text-xs text-[#7c9cc4]">群聊唤醒别名（顿号/逗号分隔）</label>
@@ -218,13 +265,80 @@ export function RulesView() {
             onChange={(e) => setAliases(e.target.value)}
             className="glass-input px-3.5 py-2 text-xs"
           />
-          <label className="text-xs text-[#7c9cc4]">启用群聊列表（留空表示全部未屏蔽群）</label>
-          <textarea
-            value={activeGroups}
-            onChange={(e) => setActiveGroups(e.target.value)}
-            rows={2}
-            className="glass-input p-3 text-xs font-mono"
-          />
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs text-[#7c9cc4]">
+              群聊识别白名单（默认仅识别已选群聊，留空则不识别任何群）
+            </label>
+            <span
+              className={`text-[11px] px-2 py-0.5 rounded-full border shrink-0 ${
+                activeGroupEntries.length > 0
+                  ? "bg-[#e4b863]/15 border-[#e4b863]/40 text-[#e4b863]"
+                  : "bg-amber-500/10 border-amber-400/30 text-amber-200"
+              }`}
+            >
+              {activeGroupEntries.length > 0
+                ? `已选 ${activeGroupEntries.length} 个群`
+                : "未选群聊 · 当前忽略全部群消息"}
+            </span>
+          </div>
+          <div className="rounded-xl bg-[#060a13]/60 border border-white/10 p-2.5 flex flex-col gap-2">
+            {activeGroupEntries.length === 0 ? (
+              <div className="text-xs text-[#7c9cc4] py-2 px-1">
+                当前未选中任何群聊，不会识别、记录或回复任何群消息。请点击右上角「选取白名单群聊」添加目标群聊。
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                {activeGroupEntries.map((entry) => {
+                  const matched = knownGroupsMap.get(entry);
+                  const displayName = matched?.name || entry;
+                  const showId = matched && matched.name && matched.name !== entry;
+                  return (
+                    <span
+                      key={entry}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.05] border border-white/15 text-xs text-white"
+                    >
+                      <Users className="w-3 h-3 text-[#e4b863] shrink-0" />
+                      <span className="font-medium truncate max-w-[160px]">{displayName}</span>
+                      {showId && (
+                        <span className="text-[10px] font-mono text-[#7c9cc4]">{entry}</span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => removeGroupEntry(entry)}
+                        className="text-[#7c9cc4] hover:text-rose-300 transition ml-0.5"
+                        title="移出群聊白名单"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+            <div className="pt-1 border-t border-white/10">
+              <button
+                type="button"
+                onClick={() => setShowManualGroups((v) => !v)}
+                className="text-[11px] text-[#7c9cc4] hover:text-white flex items-center gap-1"
+              >
+                {showManualGroups ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                手动编辑 / 兼容旧群名（每行一个 chatroom ID 或群名）
+              </button>
+              {showManualGroups && (
+                <textarea
+                  value={activeGroups}
+                  onChange={(e) => setActiveGroups(e.target.value)}
+                  rows={2}
+                  placeholder="例如：47306937811@chatroom"
+                  className="glass-input w-full p-2.5 text-xs font-mono mt-2"
+                />
+              )}
+            </div>
+          </div>
           <div className="grid grid-cols-3 gap-2.5">
             <div>
               <label className="text-[11px] text-[#7c9cc4]">上下文条数</label>
@@ -340,6 +454,17 @@ export function RulesView() {
         open={pickerTarget !== null}
         onClose={() => setPickerTarget(null)}
         onConfirm={appendPicked}
+        mode={pickerTarget === "groups" ? "groups" : "contacts"}
+        initialSelected={
+          pickerTarget === "groups"
+            ? activeGroupEntries
+            : pickerTarget === "masters"
+            ? splitLines(masters)
+            : pickerTarget === "whitelist"
+            ? splitLines(whitelist)
+            : []
+        }
+        confirmLabel={pickerTarget === "groups" ? "应用群聊白名单" : "添加选中联系人"}
       />
     </div>
   );

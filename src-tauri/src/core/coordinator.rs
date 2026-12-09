@@ -421,6 +421,13 @@ impl BridgeCoordinator {
 
         let is_group = username.ends_with("@chatroom");
         let chat_name = self.wechat_worker.get_display_name(&username, None);
+        if is_group && !self.rule_engine.is_group_whitelisted(&username, &chat_name) {
+            {
+                let mut st = self.stats.lock().unwrap();
+                st.ignored_count += 1;
+            }
+            return;
+        }
         let my_wxid = self.wechat_worker.my_wxid.read().unwrap().clone();
         let my_nick = self.wechat_worker.my_nickname.read().unwrap().clone();
         let is_self_sent = msg.status == 2
@@ -1126,7 +1133,9 @@ impl BridgeCoordinator {
         let now = now_ts();
         let mut gmap = self.group_chat_activity.lock().unwrap();
         for g in avail_groups {
-            if self.rule_engine.is_blocked(&g.name, "", &g.id, "") {
+            if !self.rule_engine.is_group_whitelisted(&g.id, &g.name)
+                || self.rule_engine.is_blocked(&g.name, "", &g.id, "")
+            {
                 continue;
             }
             let recent = self.wechat_worker.get_recent_messages(&g.id, 1);
@@ -1267,7 +1276,6 @@ impl BridgeCoordinator {
                     .unwrap_or(30.0)
                     .max(1.0);
                 let base_interval = interval_min * 60.0;
-                let active_groups = coord.config_mgr.get_string_list("group_chat", "active_groups");
 
                 let snapshot: Vec<(String, GroupActivity)> = {
                     let gmap = coord.group_chat_activity.lock().unwrap();
@@ -1276,15 +1284,12 @@ impl BridgeCoordinator {
 
                 let mut triggered: Option<(String, String)> = None;
                 for (chat_id, act) in snapshot {
-                    if coord.rule_engine.is_blocked(&act.chat_name, "", &chat_id, "") {
-                        coord.group_chat_activity.lock().unwrap().remove(&chat_id);
-                        continue;
-                    }
-                    if !active_groups.is_empty()
-                        && !active_groups
-                            .iter()
-                            .any(|g| g.trim() == act.chat_name || g.trim() == chat_id)
+                    if !coord
+                        .rule_engine
+                        .is_group_whitelisted(&chat_id, &act.chat_name)
+                        || coord.rule_engine.is_blocked(&act.chat_name, "", &chat_id, "")
                     {
+                        coord.group_chat_activity.lock().unwrap().remove(&chat_id);
                         continue;
                     }
                     let jitter = {

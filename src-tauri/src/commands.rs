@@ -428,7 +428,18 @@ pub async fn extract_sqlcipher_keys(
 pub async fn restart_wechat_clean(state: tauri::State<'_, AppState>) -> Result<ActionResult, String> {
     let coord = state.coordinator.clone();
     tokio::task::spawn_blocking(move || {
-        let (ok, message) = coord.wechat_worker.restart_wechat_clean();
+        let was_running = coord
+            .is_running
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if was_running {
+            coord.log("🔄 正在执行纯净重启微信，已自动停止桥接服务；待微信重新登录后请重新点击「启动桥接」恢复监听。");
+            coord.stop_bridge();
+        }
+        let (ok, mut message) = coord.wechat_worker.restart_wechat_clean();
+        coord.emit_status();
+        if was_running && ok {
+            message.push_str("（桥接服务已同步停止，请在微信登录完成后重新启动桥接）");
+        }
         ActionResult { ok, message }
     })
     .await

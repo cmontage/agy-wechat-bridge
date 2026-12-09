@@ -322,7 +322,28 @@ impl WeChatWorker {
         "群友".to_string()
     }
 
+    fn ensure_db_opened_cached(&self) {
+        if self.db.read().unwrap().is_some() {
+            return;
+        }
+        let Some(db_dir) = self.resolve_db_dir().path else {
+            return;
+        };
+        let Ok(db) = WeChatDb::open(db_dir, self.key_store.clone()) else {
+            return;
+        };
+        if !db.has_working_key() {
+            return;
+        }
+        let nick = db.get_self_nickname();
+        let wxid = db.wxid.clone();
+        *self.my_wxid.write().unwrap() = wxid;
+        *self.my_nickname.write().unwrap() = nick;
+        *self.db.write().unwrap() = Some(db);
+    }
+
     pub fn get_available_groups(&self) -> Vec<ChatItem> {
+        self.ensure_db_opened_cached();
         self.db
             .read()
             .unwrap()
@@ -332,6 +353,7 @@ impl WeChatWorker {
     }
 
     pub fn get_available_contacts(&self) -> Vec<ChatItem> {
+        self.ensure_db_opened_cached();
         self.db
             .read()
             .unwrap()

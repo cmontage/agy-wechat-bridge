@@ -289,7 +289,7 @@ mod linux_impl {
         None
     }
 
-    pub(crate) fn stop_existing_wechat_gracefully() {
+    pub fn stop_existing_wechat_gracefully() {
         let self_pid = std::process::id();
         let pids: Vec<u32> = find_linux_wechat_pids()
             .into_iter()

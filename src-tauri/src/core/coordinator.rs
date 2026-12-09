@@ -795,8 +795,10 @@ impl BridgeCoordinator {
             return;
         }
         if !decision.should_reply {
-            let mut st = self.stats.lock().unwrap();
-            st.ignored_count += 1;
+            {
+                let mut st = self.stats.lock().unwrap();
+                st.ignored_count += 1;
+            }
             self.emit_status();
             return;
         }
@@ -1130,8 +1132,7 @@ impl BridgeCoordinator {
         if avail_groups.is_empty() {
             return;
         }
-        let now = now_ts();
-        let mut gmap = self.group_chat_activity.lock().unwrap();
+        let mut fetched: Vec<(String, String, f64)> = Vec::new();
         for g in avail_groups {
             if !self.rule_engine.is_group_whitelisted(&g.id, &g.name)
                 || self.rule_engine.is_blocked(&g.name, "", &g.id, "")
@@ -1140,14 +1141,22 @@ impl BridgeCoordinator {
             }
             let recent = self.wechat_worker.get_recent_messages(&g.id, 1);
             let last_msg_time = recent.last().map(|m| m.create_time).unwrap_or(0.0);
-            let act = gmap.entry(g.id.clone()).or_insert_with(|| GroupActivity {
-                chat_name: g.name.clone(),
+            fetched.push((g.id, g.name, last_msg_time));
+        }
+        if fetched.is_empty() {
+            return;
+        }
+        let now = now_ts();
+        let mut gmap = self.group_chat_activity.lock().unwrap();
+        for (id, name, last_msg_time) in fetched {
+            let act = gmap.entry(id).or_insert_with(|| GroupActivity {
+                chat_name: name.clone(),
                 last_msg_time,
                 last_reply_time: now,
                 unread_count: 0,
                 last_is_self: false,
             });
-            act.chat_name = g.name.clone();
+            act.chat_name = name;
             if last_msg_time > act.last_msg_time {
                 act.last_msg_time = last_msg_time;
             }
@@ -1390,5 +1399,62 @@ impl BridgeCoordinator {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_process_single_message_ignored_does_not_deadlock() {
+        let _guard = runtime_paths::TEST_DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().to_string_lossy().to_string();
+        runtime_paths::set_data_dir_override(Some(&p));
+
+        let coord = BridgeCoordinator::new();
+        coord.config_mgr.set_value(
+            "group_chat",
+            "active_groups",
+            serde_json::json!(["test_grp@chatroom"]),
+            false,
+        );
+
+        let emitted = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let emitted_cb = emitted.clone();
+        coord.set_emitters(
+            Arc::new(|_| {}),
+            Arc::new(move |st| {
+                emitted_cb.lock().unwrap().push(st.stats.ignored_count);
+            }),
+            Arc::new(|_| {}),
+        );
+
+        for (idx, body) in ["wxid_sender1:\n太惊人了", "wxid_sender2:\n第二条消息"]
+            .iter()
+            .enumerate()
+        {
+            coord.process_single_message(WeChatMessage {
+                username: "test_grp@chatroom".to_string(),
+                sender_username: String::new(),
+                local_id: (idx + 1) as i64,
+                local_type: 1,
+                content: (*body).to_string(),
+                raw_content: (*body).to_string(),
+                create_time: now_ts(),
+                sort_seq: (idx + 1) as i64,
+                server_id: format!("srv_{}", idx + 1),
+                status: 3,
+                origin_source: 2,
+            });
+        }
+
+        let st = coord.get_status();
+        assert_eq!(st.stats.ignored_count, 2);
+        assert_eq!(*emitted.lock().unwrap(), vec![1, 2]);
+        runtime_paths::set_data_dir_override(None);
     }
 }

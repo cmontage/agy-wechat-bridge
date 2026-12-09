@@ -98,7 +98,8 @@ fn sync_agy_driver_if_needed(coord: &BridgeCoordinator, section: &str) {
     if section == "agy" {
         let cli = coord.config_mgr.get_str("agy", "cli_path", "agy");
         let timeout = coord.config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
-        coord.agy_driver.update_settings(&cli, timeout);
+        let proxy = coord.config_mgr.get_str("agy", "proxy", "");
+        coord.agy_driver.update_settings(&cli, timeout, &proxy);
     }
 }
 
@@ -372,6 +373,10 @@ pub async fn test_agy_cli(
 ) -> Result<AgyResponse, String> {
     let coord = state.coordinator.clone();
     tokio::task::spawn_blocking(move || {
+        let cli = coord.config_mgr.get_str("agy", "cli_path", "agy");
+        let to = coord.config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
+        let proxy = coord.config_mgr.get_str("agy", "proxy", "");
+        coord.agy_driver.update_settings(&cli, to, &proxy);
         let model = coord.config_mgr.get_str("agy", "model", "");
         let effort = coord.config_mgr.get_str("agy", "effort", "");
         let skip_perm = coord.config_mgr.get_bool("agy", "skip_permissions", true);

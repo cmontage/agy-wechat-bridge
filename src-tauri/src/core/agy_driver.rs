@@ -3,9 +3,10 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -184,8 +185,127 @@ impl PersistentState {
 pub struct AgyDriver {
     cli_path: Arc<Mutex<String>>,
     timeout_secs: Arc<Mutex<u64>>,
+    proxy: Arc<Mutex<String>>,
     state: Arc<Mutex<PersistentState>>,
     pub mock_mode: Arc<Mutex<bool>>,
+}
+
+/// Extract HTTP/HTTPS proxy URL from shell config snippets (ignoring comments).
+pub fn parse_proxy_from_shell_text(content: &str) -> Option<String> {
+    let re = Regex::new(
+        r#"(?i)^\s*(?:export\s+)?(?:https_proxy|http_proxy)\s*=\s*["']?([^\s"'#]+)["']?"#,
+    )
+    .ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(cap) = re.captures(trimmed) {
+            let url = cap[1].trim();
+            if !url.is_empty()
+                && (url.contains("://") || url.contains(':'))
+                && !url.eq_ignore_ascii_case("direct")
+            {
+                return Some(url.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn proxy_host_port_reachable(proxy_url: &str) -> bool {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let Ok(addrs) = host_port.to_socket_addrs() else {
+        return false;
+    };
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn has_inherited_proxy_env() -> bool {
+    [
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ]
+    .iter()
+    .any(|k| {
+        std::env::var(k)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    })
+}
+
+/// Resolve an optional proxy URL strictly for the `agy` CLI child process.
+/// Returns `None` when explicitly set to `"direct"`/`"none"`, when proxy env vars are
+/// already inherited, or when no local proxy port is listening.
+pub fn resolve_agy_proxy(configured: &str) -> Option<String> {
+    let cfg = configured.trim();
+    if cfg.eq_ignore_ascii_case("direct") || cfg.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if !cfg.is_empty() {
+        return Some(cfg.to_string());
+    }
+    if has_inherited_proxy_env() {
+        return None;
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_cand = |s: String| {
+        let t = s.trim().to_string();
+        if !t.is_empty() && seen.insert(t.clone()) {
+            candidates.push(t);
+        }
+    };
+
+    if let Some(home) = dirs::home_dir() {
+        for rc in [".bashrc", ".zshrc", ".profile", ".xprofile"] {
+            if let Ok(text) = fs::read_to_string(home.join(rc)) {
+                if let Some(p) = parse_proxy_from_shell_text(&text) {
+                    push_cand(p);
+                }
+            }
+        }
+    }
+    if let Ok(text) = fs::read_to_string("/etc/environment") {
+        if let Some(p) = parse_proxy_from_shell_text(&text) {
+            push_cand(p);
+        }
+    }
+    for fallback in [
+        "http://127.0.0.1:7890",
+        "http://127.0.0.1:7897",
+        "http://127.0.0.1:10809",
+        "http://127.0.0.1:10808",
+    ] {
+        push_cand(fallback.to_string());
+    }
+
+    candidates
+        .into_iter()
+        .find(|cand| proxy_host_port_reachable(cand))
 }
 
 pub fn resolve_cli_executable(configured: &str) -> String {
@@ -297,6 +417,7 @@ impl AgyDriver {
         Self {
             cli_path: Arc::new(Mutex::new(cli_path.to_string())),
             timeout_secs: Arc::new(Mutex::new(timeout_secs.max(10))),
+            proxy: Arc::new(Mutex::new(String::new())),
             state: Arc::new(Mutex::new(PersistentState {
                 child: None,
                 stdin: None,
@@ -308,9 +429,38 @@ impl AgyDriver {
         }
     }
 
-    pub fn update_settings(&self, cli_path: &str, timeout_secs: u64) {
+    pub fn update_settings(&self, cli_path: &str, timeout_secs: u64, proxy: &str) {
         *self.cli_path.lock().unwrap() = cli_path.to_string();
         *self.timeout_secs.lock().unwrap() = timeout_secs.max(10);
+        *self.proxy.lock().unwrap() = proxy.trim().to_string();
+    }
+
+    fn apply_agy_child_env(&self, cmd: &mut Command) -> Option<String> {
+        let configured_proxy = self.proxy.lock().unwrap().clone();
+        let resolved_proxy = resolve_agy_proxy(&configured_proxy);
+        if let Some(ref p) = resolved_proxy {
+            cmd.env("http_proxy", p)
+                .env("https_proxy", p)
+                .env("HTTP_PROXY", p)
+                .env("HTTPS_PROXY", p);
+        }
+        #[cfg(unix)]
+        if let Some(home) = dirs::home_dir() {
+            let local_bin = home.join(".local").join("bin");
+            if local_bin.is_dir() {
+                let cur_path = std::env::var("PATH").unwrap_or_default();
+                let lb = local_bin.to_string_lossy();
+                if !cur_path.split(':').any(|seg| seg == lb.as_ref()) {
+                    let next_path = if cur_path.is_empty() {
+                        lb.to_string()
+                    } else {
+                        format!("{}:{}", lb, cur_path)
+                    };
+                    cmd.env("PATH", next_path);
+                }
+            }
+        }
+        resolved_proxy
     }
 
     /// Fast, non-spawning check verifying whether the configured Antigravity CLI can be located
@@ -450,6 +600,7 @@ impl AgyDriver {
             }
         }
 
+        self.apply_agy_child_env(&mut cmd);
         cmd.current_dir(runtime_paths::get_data_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -565,6 +716,7 @@ impl AgyDriver {
                     let mut final_response = String::new();
                     let mut status = String::from("UNKNOWN");
                     let mut error = String::new();
+                    let mut got_result = false;
                     let deadline = Instant::now() + Duration::from_secs(timeout);
 
                     while Instant::now() < deadline {
@@ -598,6 +750,7 @@ impl AgyDriver {
                                             }
                                         }
                                         Some("result") => {
+                                            got_result = true;
                                             if let Some(res) = data.get("result") {
                                                 status = res
                                                     .get("status")
@@ -651,6 +804,18 @@ impl AgyDriver {
                             error: String::new(),
                             duration,
                             cot_leaked: resp_text != raw_text,
+                        };
+                    }
+                    if !got_result && error.is_empty() && Instant::now() >= deadline {
+                        st.close();
+                        return AgyResponse {
+                            success: false,
+                            response: String::new(),
+                            reply: String::new(),
+                            conversation_id: conversation_id.unwrap_or("").to_string(),
+                            error: format!("调用超时 ({}秒未响应)", timeout),
+                            duration,
+                            cot_leaked: false,
                         };
                     }
                 }
@@ -719,6 +884,7 @@ impl AgyDriver {
                 cmd.arg(part);
             }
         }
+        self.apply_agy_child_env(&mut cmd);
         cmd.arg(format!("--print={}", prompt))
             .current_dir(runtime_paths::get_data_dir())
             .stdout(Stdio::piped())
@@ -982,5 +1148,25 @@ mod tests {
             let (ok, _) = drv.check_cli_available();
             assert!(ok);
         }
+    }
+
+    #[test]
+    fn test_parse_proxy_from_shell_text_and_direct_override() {
+        let rc = r#"
+# export https_proxy="http://127.0.0.1:9999"
+alias ll='ls -al'
+export http_proxy="http://127.0.0.1:7890"
+export https_proxy="http://127.0.0.1:7890"
+"#;
+        assert_eq!(
+            parse_proxy_from_shell_text(rc),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(resolve_agy_proxy("direct"), None);
+        assert_eq!(resolve_agy_proxy("NONE"), None);
+        assert_eq!(
+            resolve_agy_proxy("http://127.0.0.1:8888"),
+            Some("http://127.0.0.1:8888".to_string())
+        );
     }
 }

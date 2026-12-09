@@ -250,7 +250,16 @@ impl BridgeCoordinator {
         }
         let cli = self.config_mgr.get_str("agy", "cli_path", "agy");
         let to = self.config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
-        self.agy_driver.update_settings(&cli, to);
+        let proxy = self.config_mgr.get_str("agy", "proxy", "");
+        self.agy_driver.update_settings(&cli, to, &proxy);
+        if !crate::core::agy_driver::has_inherited_proxy_env() {
+            if let Some(p) = crate::core::agy_driver::resolve_agy_proxy(&proxy) {
+                self.log(&format!(
+                    "🌐 [AGY CLI] 桌面启动未继承终端代理，已自动为 agy 启用本地代理 {}（微信保持直连）",
+                    p
+                ));
+            }
+        }
 
         let (ok, msg) = self.wechat_worker.connect();
         if !ok {
@@ -312,7 +321,11 @@ impl BridgeCoordinator {
                     cli_msg
                 ));
             } else {
-                let model = self.config_mgr.get_str("agy", "model", "");
+                let cli = self.config_mgr.get_str("agy", "cli_path", "agy");
+        let to = self.config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
+        let proxy = self.config_mgr.get_str("agy", "proxy", "");
+        self.agy_driver.update_settings(&cli, to, &proxy);
+        let model = self.config_mgr.get_str("agy", "model", "");
                 let effort = self.config_mgr.get_str("agy", "effort", "");
                 let skip_perm = self.config_mgr.get_bool("agy", "skip_permissions", true);
                 let extra = self.config_mgr.get_str("agy", "extra_args", "");
@@ -512,13 +525,7 @@ impl BridgeCoordinator {
                 &qi.ref_chatusr,
                 &qi.ref_display,
             );
-            let ref_desc = match qi.ref_type.as_str() {
-                "47" => "[动画表情]".to_string(),
-                "3" => "[图片]".to_string(),
-                "34" => "[语音]".to_string(),
-                "43" => "[视频]".to_string(),
-                _ => parsers::clean_message_text(&qi.ref_content),
-            };
+            let ref_desc = parsers::summarize_quoted_content(&qi.ref_type, &qi.ref_content);
             if ref_desc.is_empty() {
                 clean_title
             } else {
@@ -712,13 +719,19 @@ impl BridgeCoordinator {
             return;
         }
 
-        // Repeat Buster on group chats
+        // Repeat Buster on group chats (never repeat/roast media placeholder strings like [动画表情])
         let rb_enabled = self
             .config_mgr
             .get_value("group_chat", "repeat_buster")
             .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
             .unwrap_or(true);
-        if is_group && rb_enabled {
+        let rb_eligible = is_group
+            && rb_enabled
+            && !is_direct_img
+            && !is_direct_emoji
+            && media_summary.is_none()
+            && !Self::is_media_placeholder_text(&clean_content);
+        if rb_eligible {
             let trig_cnt = self
                 .config_mgr
                 .get_value("group_chat", "repeat_buster")
@@ -830,6 +843,9 @@ impl BridgeCoordinator {
             is_direct_emoji,
             quote_info.as_ref(),
             &ctx_media_msgs,
+            is_group,
+            false,
+            &clean_content,
         );
         if !vision_images.is_empty() {
             let names: Vec<String> = vision_images
@@ -888,6 +904,49 @@ impl BridgeCoordinator {
         );
     }
 
+    pub(crate) fn is_media_placeholder_text(text: &str) -> bool {
+        let t = text.trim();
+        matches!(
+            t,
+            "[动画表情]"
+                | "[图片]"
+                | "[语音]"
+                | "[视频]"
+                | "[文件]"
+                | "[位置]"
+                | "[卡片/链接]"
+                | "[小程序]"
+                | "[表情]"
+        ) || t.starts_with("[聊天记录")
+    }
+
+    pub(crate) fn has_visual_intent(text: &str) -> bool {
+        let lower = text.trim().to_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        const KEYWORDS: &[&str] = &[
+            "图",
+            "看",
+            "表情",
+            "截图",
+            "照片",
+            "画面",
+            "长啥样",
+            "啥意思",
+            "发啥",
+            "拍的",
+            "这张",
+            "那张",
+            "上面",
+            "刚才发",
+            "识图",
+            "画的",
+            "p的",
+        ];
+        KEYWORDS.iter().any(|kw| lower.contains(kw))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_vision_images_for_turn(
         &self,
@@ -899,6 +958,9 @@ impl BridgeCoordinator {
         is_direct_emoji: bool,
         quote_info: Option<&parsers::QuoteInfo>,
         ctx_media_msgs: &[WeChatMessage],
+        is_group: bool,
+        is_proactive: bool,
+        clean_content: &str,
     ) -> Vec<VisionImageRef> {
         if !self.config_mgr.get_bool("vision", "enabled", true) {
             return Vec::new();
@@ -986,19 +1048,25 @@ impl BridgeCoordinator {
         }
 
         // 3. Recent image from same sender within follow-up window (e.g. photo followed by text question)
+        let visual_intent = Self::has_visual_intent(clean_content);
         if results.len() < MAX_IMAGES && !sender_id.is_empty() && quote_info.is_none() {
             let win_sec = self
                 .config_mgr
                 .get_f64("vision", "followup_window_seconds", 60.0)
                 .max(10.0);
             let cached_opt = {
-                let mut map = self.recent_user_images.lock().unwrap();
-                map.remove(&(chat_id.to_string(), sender_id.to_string()))
+                let map = self.recent_user_images.lock().unwrap();
+                map.get(&(chat_id.to_string(), sender_id.to_string())).cloned()
             };
             if let Some(cached) = cached_opt {
-                if (now_ts() - cached.recorded_ts) <= win_sec
+                let allow_followup = !is_group || !cached.is_emoji || visual_intent;
+                if allow_followup
+                    && (now_ts() - cached.recorded_ts) <= win_sec
                     && !(cached.local_id > 0 && seen_lids.contains(&cached.local_id))
                 {
+                    let mut map = self.recent_user_images.lock().unwrap();
+                    map.remove(&(chat_id.to_string(), sender_id.to_string()));
+                    drop(map);
                     let p = self.wechat_worker.resolve_message_image(
                         chat_id,
                         Some(cached.local_id),
@@ -1024,48 +1092,50 @@ impl BridgeCoordinator {
             }
         }
 
-        // 4. Recent context images/emojis in group or private window (newest first)
-        for m in ctx_media_msgs.iter().rev() {
-            if results.len() >= MAX_IMAGES {
-                break;
+        // 4. Recent context images/emojis in group or private window (strictly on-demand)
+        if is_proactive || visual_intent {
+            for m in ctx_media_msgs.iter().rev() {
+                if results.len() >= MAX_IMAGES {
+                    break;
+                }
+                if m.local_id > 0 && seen_lids.contains(&m.local_id) {
+                    continue;
+                }
+                if m.local_id == cur_msg.local_id && cur_msg.local_id > 0 {
+                    continue;
+                }
+                let (sid_opt, body) = if chat_id.ends_with("@chatroom") {
+                    parsers::extract_group_sender_and_content(&m.raw_content)
+                } else {
+                    (None, m.raw_content.clone())
+                };
+                let is_emo = media_resolver::is_emoji_message(m.local_type, &body);
+                let sender_disp = if let Some(ref sid) = sid_opt {
+                    self.wechat_worker.get_display_name(sid, Some(chat_id))
+                } else if !m.sender_username.is_empty() {
+                    self.wechat_worker
+                        .get_display_name(&m.sender_username, Some(chat_id))
+                } else {
+                    "群友".to_string()
+                };
+                let p = self.wechat_worker.resolve_message_image(
+                    chat_id,
+                    Some(m.local_id),
+                    &m.server_id,
+                    m.create_time,
+                    &body,
+                    is_emo,
+                );
+                let kind = if is_emo { "表情包" } else { "图片" };
+                push_if_resolved(
+                    &mut results,
+                    &mut seen_paths,
+                    &mut seen_lids,
+                    p,
+                    Some(m.local_id),
+                    format!("上下文{} ({})", kind, sender_disp),
+                );
             }
-            if m.local_id > 0 && seen_lids.contains(&m.local_id) {
-                continue;
-            }
-            if m.local_id == cur_msg.local_id && cur_msg.local_id > 0 {
-                continue;
-            }
-            let (sid_opt, body) = if chat_id.ends_with("@chatroom") {
-                parsers::extract_group_sender_and_content(&m.raw_content)
-            } else {
-                (None, m.raw_content.clone())
-            };
-            let is_emo = media_resolver::is_emoji_message(m.local_type, &body);
-            let sender_disp = if let Some(ref sid) = sid_opt {
-                self.wechat_worker.get_display_name(sid, Some(chat_id))
-            } else if !m.sender_username.is_empty() {
-                self.wechat_worker
-                    .get_display_name(&m.sender_username, Some(chat_id))
-            } else {
-                "群友".to_string()
-            };
-            let p = self.wechat_worker.resolve_message_image(
-                chat_id,
-                Some(m.local_id),
-                &m.server_id,
-                m.create_time,
-                &body,
-                is_emo,
-            );
-            let kind = if is_emo { "表情包" } else { "图片" };
-            push_if_resolved(
-                &mut results,
-                &mut seen_paths,
-                &mut seen_lids,
-                p,
-                Some(m.local_id),
-                format!("上下文{} ({})", kind, sender_disp),
-            );
         }
 
         results
@@ -1082,6 +1152,10 @@ impl BridgeCoordinator {
         conv_id: Option<&str>,
         prompt: &str,
     ) {
+        let cli = self.config_mgr.get_str("agy", "cli_path", "agy");
+        let to = self.config_mgr.get_i64("agy", "timeout_seconds", 60).max(10) as u64;
+        let proxy = self.config_mgr.get_str("agy", "proxy", "");
+        self.agy_driver.update_settings(&cli, to, &proxy);
         let model = self.config_mgr.get_str("agy", "model", "");
         let effort = self.config_mgr.get_str("agy", "effort", "");
         let mode = self.config_mgr.get_str("agy", "mode", "");
@@ -1365,6 +1439,9 @@ impl BridgeCoordinator {
                         false,
                         None,
                         &ctx_media_msgs,
+                        true,
+                        true,
+                        "",
                     );
                     if !vision_images.is_empty() {
                         coord.log(&format!(
@@ -1456,5 +1533,18 @@ mod tests {
         assert_eq!(st.stats.ignored_count, 2);
         assert_eq!(*emitted.lock().unwrap(), vec![1, 2]);
         runtime_paths::set_data_dir_override(None);
+    }
+
+    #[test]
+    fn test_repeat_buster_skips_media_placeholders_and_visual_intent() {
+        assert!(BridgeCoordinator::is_media_placeholder_text("[动画表情]"));
+        assert!(BridgeCoordinator::is_media_placeholder_text("[图片]"));
+        assert!(BridgeCoordinator::is_media_placeholder_text("[聊天记录: 群聊]"));
+        assert!(!BridgeCoordinator::is_media_placeholder_text("又发你那个扫泰迪"));
+
+        assert!(!BridgeCoordinator::has_visual_intent("想我了吗小皇"));
+        assert!(!BridgeCoordinator::has_visual_intent("今晚吃啥"));
+        assert!(BridgeCoordinator::has_visual_intent("小皇看看这张图啥意思"));
+        assert!(BridgeCoordinator::has_visual_intent("刚刚那个表情包太搞了"));
     }
 }

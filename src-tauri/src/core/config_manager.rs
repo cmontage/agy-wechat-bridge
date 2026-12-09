@@ -45,7 +45,8 @@ pub fn default_config_value() -> Value {
             "mode": "",
             "timeout_seconds": 60,
             "skip_permissions": true,
-            "extra_args": ""
+            "extra_args": "",
+            "proxy": ""
         },
         "persona": {
             "bot_name": "",

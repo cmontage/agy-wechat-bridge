@@ -327,6 +327,73 @@ pub fn detect_image_ext(data: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Summarize referenced/quoted message content safely without ever leaking raw XML payloads.
+pub fn summarize_quoted_content(ref_type: &str, ref_content: &str) -> String {
+    match ref_type.trim() {
+        "47" => return "[动画表情]".to_string(),
+        "3" => return "[图片]".to_string(),
+        "34" => return "[语音]".to_string(),
+        "43" => return "[视频]".to_string(),
+        _ => {}
+    }
+
+    let trimmed = ref_content.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let decoded = if trimmed.contains("&lt;") {
+        html_escape::decode_html_entities(trimmed).to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    let looks_like_xml = ref_type.trim() == "49"
+        || decoded.contains("<msg")
+        || decoded.contains("<appmsg")
+        || decoded.contains("<?xml");
+
+    if looks_like_xml {
+        if let Some(inner_q) = parse_quote_message(&decoded) {
+            let t = clean_message_text(&inner_q.title);
+            if !t.is_empty() {
+                return t;
+            }
+        }
+        if let Some(cr) = parse_chat_record(&decoded) {
+            return format!("[聊天记录: {}]", cr.title);
+        }
+        if let Some(xml_str) = find_xml_slice(&decoded) {
+            if let Ok(doc) = Document::parse(xml_str) {
+                if let Some(appmsg) = doc.descendants().find(|n| n.has_tag_name("appmsg")) {
+                    let title = appmsg
+                        .children()
+                        .find(|n| n.has_tag_name("title"))
+                        .and_then(|n| n.text())
+                        .unwrap_or("")
+                        .trim();
+                    let clean_t = clean_message_text(title);
+                    if !clean_t.is_empty() {
+                        return clean_t;
+                    }
+                    let app_type = appmsg
+                        .children()
+                        .find(|n| n.has_tag_name("type"))
+                        .and_then(|n| n.text())
+                        .unwrap_or("")
+                        .trim();
+                    if app_type == "57" {
+                        return "[引用消息]".to_string();
+                    }
+                }
+            }
+        }
+        return "[卡片/链接]".to_string();
+    }
+
+    clean_message_text(trimmed)
+}
+
 pub fn parse_emoji_xml(ref_content: &str) -> Option<EmojiXmlInfo> {
     if ref_content.is_empty() || !ref_content.contains("<emoji") {
         return None;
@@ -466,5 +533,22 @@ mod tests {
         let exml = r#"<msg><emoji md5="abc123" cdnurl="http*#*//wxapp.tc.qq.com/1?a=1&amp;b=2" /></msg>"#;
         let e = parse_emoji_xml(exml).unwrap();
         assert_eq!(e.cdnurl, "http://wxapp.tc.qq.com/1?a=1&b=2");
+    }
+
+    #[test]
+    fn test_summarize_quoted_content_nested_appmsg_and_media() {
+        assert_eq!(summarize_quoted_content("47", "<msg><emoji/></msg>"), "[动画表情]");
+        assert_eq!(summarize_quoted_content("3", ""), "[图片]");
+        let nested_xml = r#"<?xml version="1.0"?>
+<msg>
+  <appmsg>
+    <title>枪毙</title>
+    <type>57</type>
+    <refermsg></refermsg>
+  </appmsg>
+</msg>"#;
+        assert_eq!(summarize_quoted_content("49", nested_xml), "枪毙");
+        assert_eq!(summarize_quoted_content("57", nested_xml), "枪毙");
+        assert!(!summarize_quoted_content("49", "<msg><unknown/></msg>").contains("<msg>"));
     }
 }

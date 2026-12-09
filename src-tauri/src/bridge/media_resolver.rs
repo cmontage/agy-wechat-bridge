@@ -241,9 +241,11 @@ pub fn cleanup_temp_vision_dir(max_age_secs: u64, max_files: usize) {
 }
 
 pub fn stage_vision_image_bytes(bytes: &[u8], ext: &str, tag: &str) -> Option<PathBuf> {
-    if parsers::detect_image_ext(bytes).is_none() {
+    if bytes.is_empty() || parsers::detect_image_ext(bytes).is_none() {
         return None;
     }
+    // Fully decode image before staging so corrupted/truncated payloads never reach AI API
+    let decoded = image::load_from_memory(bytes).ok()?;
     let dir = get_temp_vision_dir();
     let safe_tag: String = tag
         .chars()
@@ -255,28 +257,37 @@ pub fn stage_vision_image_bytes(bytes: &[u8], ext: &str, tag: &str) -> Option<Pa
     } else {
         safe_tag
     };
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-
-    // Convert WebP to PNG for reliable Antigravity read_file inspection
-    if ext.eq_ignore_ascii_case(".webp") {
-        if let Ok(img) = image::load_from_memory(bytes) {
-            let out_png = dir.join(format!("{}_{}.png", prefix, ts_ms));
-            if img.save_with_format(&out_png, image::ImageFormat::Png).is_ok() {
-                cleanup_temp_vision_dir(600, 50);
-                return Some(out_png);
-            }
-        }
-    }
+    let short_hash = &hex::encode(Md5::digest(bytes))[..12];
 
     let norm_ext = if ext.starts_with('.') {
         ext.to_lowercase()
     } else {
         format!(".{}", ext.to_lowercase())
     };
-    let out_path = dir.join(format!("{}_{}{}", prefix, ts_ms, norm_ext));
+
+    // Convert WebP / GIF / BMP to static PNG and deduplicate by content hash
+    if !matches!(norm_ext.as_str(), ".jpg" | ".jpeg" | ".png") {
+        let out_png = dir.join(format!("{}_{}.png", prefix, short_hash));
+        if out_png.is_file()
+            && fs::metadata(&out_png).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            cleanup_temp_vision_dir(600, 50);
+            return Some(out_png);
+        }
+        if decoded.save_with_format(&out_png, image::ImageFormat::Png).is_ok() {
+            cleanup_temp_vision_dir(600, 50);
+            return Some(out_png);
+        }
+        return None;
+    }
+
+    let out_path = dir.join(format!("{}_{}{}", prefix, short_hash, norm_ext));
+    if out_path.is_file()
+        && fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false)
+    {
+        cleanup_temp_vision_dir(600, 50);
+        return Some(out_path);
+    }
     if fs::write(&out_path, bytes).is_ok() {
         cleanup_temp_vision_dir(600, 50);
         Some(out_path)
@@ -614,7 +625,11 @@ mod tests {
             .join("Thumb");
         fs::create_dir_all(&thumb_dir).unwrap();
 
-        let jpg_bytes = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0xFF, 0xD9];
+        let mut jpg_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+            .write_to(&mut jpg_buf, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpg_bytes = jpg_buf.into_inner();
         fs::write(thumb_dir.join("42_1700000123_thumb.jpg"), &jpg_bytes).unwrap();
         // Unrelated older thumb must not be returned when target doesn't match
         fs::write(thumb_dir.join("99_1700000999_thumb.jpg"), &jpg_bytes).unwrap();
@@ -651,6 +666,32 @@ mod tests {
         cleanup_temp_vision_dir(600, 3);
         let remaining = fs::read_dir(&vdir).unwrap().count();
         assert_eq!(remaining, 3);
+
+        runtime_paths::set_data_dir_override(None);
+    }
+
+    #[test]
+    fn test_stage_vision_image_deduplicates_by_hash_and_rejects_corrupted() {
+        let _guard = runtime_paths::TEST_DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("appdata");
+        runtime_paths::set_data_dir_override(Some(&data_dir.to_string_lossy()));
+
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(2, 2))
+            .write_to(&mut png_buf, image::ImageFormat::Png)
+            .unwrap();
+        let valid_png = png_buf.into_inner();
+
+        let p1 = stage_vision_image_bytes(&valid_png, ".png", "emoji").unwrap();
+        let p2 = stage_vision_image_bytes(&valid_png, ".png", "emoji").unwrap();
+        assert_eq!(p1, p2, "identical bytes should reuse deterministic hash file");
+
+        // Truncated/corrupted PNG with valid 8-byte header must be rejected
+        let corrupted = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDRcorrupted";
+        assert!(stage_vision_image_bytes(corrupted, ".png", "emoji").is_none());
 
         runtime_paths::set_data_dir_override(None);
     }

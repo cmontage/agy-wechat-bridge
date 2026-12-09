@@ -18,6 +18,7 @@ export function PersonaView({ onSaved }: Props) {
   const [timeoutSec, setTimeoutSec] = useState(60);
   const [skipPermissions, setSkipPermissions] = useState(true);
   const [extraArgs, setExtraArgs] = useState("");
+  const [proxy, setProxy] = useState("");
   const [toast, setToast] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
   const [saving, setSaving] = useState(false);
@@ -39,6 +40,7 @@ export function PersonaView({ onSaved }: Props) {
       setTimeoutSec(agy.timeout_seconds ?? 60);
       setSkipPermissions(agy.skip_permissions ?? true);
       setExtraArgs(agy.extra_args || "");
+      setProxy(agy.proxy || "");
     });
   }, []);
 
@@ -71,6 +73,7 @@ export function PersonaView({ onSaved }: Props) {
         timeout_seconds: Number(timeoutSec) || 60,
         skip_permissions: skipPermissions,
         extra_args: extraArgs.trim(),
+        proxy: proxy.trim(),
       });
       onSaved();
       setToast("已保存并同步至 GEMINI.md");
@@ -200,6 +203,17 @@ export function PersonaView({ onSaved }: Props) {
               value={extraArgs}
               onChange={(e) => setExtraArgs(e.target.value)}
               placeholder="--foo bar"
+              className="glass-input w-full px-3.5 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-[#7c9cc4] mb-1">
+              AGY 专用代理（留空自动探测，填 direct 禁用）
+            </label>
+            <input
+              value={proxy}
+              onChange={(e) => setProxy(e.target.value)}
+              placeholder="例如 http://127.0.0.1:7890"
               className="glass-input w-full px-3.5 py-2 text-sm"
             />
           </div>

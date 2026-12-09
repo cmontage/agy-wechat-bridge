@@ -1075,28 +1075,18 @@ fn copy_image_linux(path: &Path, ds: &str) -> bool {
     false
 }
 
-pub fn find_x11_wechat_window() -> Option<(String, String, i32, i32)> {
-    if !which_exists("xdotool") {
-        return None;
-    }
-    let my_pid = std::process::id().to_string();
-    let wx_pids: HashSet<String> = find_linux_wechat_pids()
-        .into_iter()
-        .map(|p| p.to_string())
-        .collect();
-
-    let mut fallback: Option<(String, String, i32, i32)> = None;
+fn search_x11_wechat_candidate(
+    queries: &[Vec<&str>],
+    my_pid: &str,
+    wx_pids: &HashSet<String>,
+) -> Option<(String, String, i32, i32)> {
+    let w_re = Regex::new(r"WIDTH=(\d+)").ok();
+    let h_re = Regex::new(r"HEIGHT=(\d+)").ok();
     let mut seen_wids = HashSet::new();
+    let mut best: Option<(i32, i64, String, String, i32, i32)> = None;
 
-    for query in [
-        vec!["xdotool", "search", "--onlyvisible", "--class", "wechat"],
-        vec!["xdotool", "search", "--onlyvisible", "--class", "weixin"],
-        vec!["xdotool", "search", "--onlyvisible", "--name", "^微信$"],
-        vec!["xdotool", "search", "--onlyvisible", "--name", "微信"],
-        vec!["xdotool", "search", "--onlyvisible", "--name", "WeChat"],
-        vec!["xdotool", "search", "--onlyvisible", "--name", "Weixin"],
-    ] {
-        let (rc, out, _) = run_cmd_capture(&query);
+    for query in queries {
+        let (rc, out, _) = run_cmd_capture(query);
         if rc != 0 {
             continue;
         }
@@ -1114,29 +1104,87 @@ pub fn find_x11_wechat_window() -> Option<(String, String, i32, i32)> {
             if win_pid.trim() == my_pid
                 || t_lower.contains("antigravity wechat bridge")
                 || t_lower.contains("agy-wechat-bridge")
+                || t_lower.contains("wechatappex")
             {
                 continue;
             }
             let (_, geo, _) = run_cmd_capture(&["xdotool", "getwindowgeometry", "--shell", wid]);
-            let w = Regex::new(r"WIDTH=(\d+)")
-                .ok()
+            let w = w_re
+                .as_ref()
                 .and_then(|r| r.captures(&geo))
                 .and_then(|c| c[1].parse::<i32>().ok())
                 .unwrap_or(0);
-            let h = Regex::new(r"HEIGHT=(\d+)")
-                .ok()
+            let h = h_re
+                .as_ref()
                 .and_then(|r| r.captures(&geo))
                 .and_then(|c| c[1].parse::<i32>().ok())
                 .unwrap_or(0);
-            if wx_pids.contains(win_pid.trim()) || title == "微信" || title == "WeChat" || title == "Weixin" {
-                return Some((wid.to_string(), title, w, h));
+            // Ignore tiny 10x10 / helper windows
+            if w < 200 || h < 200 {
+                continue;
             }
-            if fallback.is_none() && w > 0 && h > 0 {
-                fallback = Some((wid.to_string(), title, w, h));
+            let mut score = 0i32;
+            if wx_pids.contains(win_pid.trim()) {
+                score += 1000;
+            }
+            if title == "微信" || title == "WeChat" || title == "Weixin" {
+                score += 500;
+            }
+            let area = (w as i64) * (h as i64);
+            let replace = match &best {
+                None => true,
+                Some((b_score, b_area, _, _, _, _)) => {
+                    score > *b_score || (score == *b_score && area > *b_area)
+                }
+            };
+            if replace {
+                best = Some((score, area, wid.to_string(), title, w, h));
             }
         }
     }
-    fallback
+    best.map(|(_, _, wid, title, w, h)| (wid, title, w, h))
+}
+
+pub fn find_x11_wechat_window_ex(allow_unmapped: bool) -> Option<(String, String, i32, i32, bool)> {
+    if !which_exists("xdotool") {
+        return None;
+    }
+    let my_pid = std::process::id().to_string();
+    let wx_pids: HashSet<String> = find_linux_wechat_pids()
+        .into_iter()
+        .map(|p| p.to_string())
+        .collect();
+
+    let visible_queries = [
+        vec!["xdotool", "search", "--onlyvisible", "--class", "wechat"],
+        vec!["xdotool", "search", "--onlyvisible", "--class", "weixin"],
+        vec!["xdotool", "search", "--onlyvisible", "--name", "^微信$"],
+        vec!["xdotool", "search", "--onlyvisible", "--name", "微信"],
+        vec!["xdotool", "search", "--onlyvisible", "--name", "WeChat"],
+        vec!["xdotool", "search", "--onlyvisible", "--name", "Weixin"],
+    ];
+    if let Some((wid, title, w, h)) = search_x11_wechat_candidate(&visible_queries, &my_pid, &wx_pids) {
+        return Some((wid, title, w, h, true));
+    }
+
+    if !allow_unmapped {
+        return None;
+    }
+
+    let hidden_queries = [
+        vec!["xdotool", "search", "--class", "wechat"],
+        vec!["xdotool", "search", "--class", "weixin"],
+        vec!["xdotool", "search", "--name", "^微信$"],
+        vec!["xdotool", "search", "--name", "微信"],
+        vec!["xdotool", "search", "--name", "WeChat"],
+        vec!["xdotool", "search", "--name", "Weixin"],
+    ];
+    search_x11_wechat_candidate(&hidden_queries, &my_pid, &wx_pids)
+        .map(|(wid, title, w, h)| (wid, title, w, h, false))
+}
+
+pub fn find_x11_wechat_window() -> Option<(String, String, i32, i32)> {
+    find_x11_wechat_window_ex(false).map(|(wid, title, w, h, _)| (wid, title, w, h))
 }
 
 pub fn is_wechat_logged_out(last_msg_age_secs: f64, is_connected: bool) -> bool {
@@ -1171,11 +1219,21 @@ pub fn send_message(chat_name: &str, text: &str, images: &[String]) -> (bool, St
         if !which_exists("xclip") && !which_exists("xsel") {
             return (false, "缺少 xclip / xsel 工具，无法粘贴消息".to_string());
         }
-        let Some((wid, _, _, _)) = find_x11_wechat_window() else {
-            return (false, "未找到可见的 Linux 微信窗口，请确认微信已打开并登录".to_string());
+        let Some((wid, _, _, _, is_visible)) = find_x11_wechat_window_ex(true) else {
+            return (false, "未找到可用的 Linux 微信窗口，请确认微信已打开并登录".to_string());
         };
         let (_, prev_win, _) = run_cmd_capture(&["xdotool", "getactivewindow"]);
-        let (rc, _, err) = run_cmd_capture(&["xdotool", "windowactivate", "--sync", &wid]);
+        if !is_visible {
+            run_cmd_capture(&["xdotool", "windowmap", &wid]);
+            thread::sleep(Duration::from_millis(180));
+            run_cmd_capture(&["xdotool", "windowraise", &wid]);
+        }
+        let (mut rc, _, mut err) = run_cmd_capture(&["xdotool", "windowactivate", "--sync", &wid]);
+        if rc != 0 {
+            run_cmd_capture(&["xdotool", "windowmap", &wid]);
+            thread::sleep(Duration::from_millis(150));
+            (rc, _, err) = run_cmd_capture(&["xdotool", "windowactivate", "--sync", &wid]);
+        }
         if rc != 0 {
             return (false, format!("激活微信窗口失败: {}", err));
         }

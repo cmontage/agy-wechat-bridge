@@ -496,3 +496,7 @@ pub fn diagnose_environment(
     }
     lines
 }
+
+pub fn extract_v2_image_aes_key() -> Option<String> {
+    None
+}

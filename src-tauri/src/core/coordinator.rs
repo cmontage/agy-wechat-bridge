@@ -107,6 +107,7 @@ struct RecentMediaEntry {
     svrid: String,
     create_time: f64,
     raw_content: String,
+    packed_info_data: Vec<u8>,
     is_emoji: bool,
     recorded_ts: f64,
 }
@@ -619,6 +620,7 @@ impl BridgeCoordinator {
                     svrid: msg.server_id.clone(),
                     create_time: msg.create_time,
                     raw_content: body_content.clone(),
+                    packed_info_data: msg.packed_info_data.clone(),
                     is_emoji: is_direct_emoji,
                     recorded_ts: now,
                 },
@@ -654,6 +656,7 @@ impl BridgeCoordinator {
                             &qi.ref_svrid,
                             ref_ct,
                             &qi.ref_content,
+                            &[],
                             is_emoji_ref,
                         ) {
                             self.tag_mgr.add_tag(
@@ -875,7 +878,14 @@ impl BridgeCoordinator {
                 })
                 .unwrap_or(false)
         {
-            self.log("⚠️ [按需识图] 未能在本地缓存/网络中提取到图片文件，按文本摘要继续回复");
+            if let Some(ref q) = quote_info {
+                self.log(&format!(
+                    "⚠️ [按需识图] 未能在本地缓存/网络中提取到被引用图片 (svrid={}, type={})，已禁止回退无关上下文表情，按文本摘要继续回复",
+                    q.ref_svrid, q.ref_type
+                ));
+            } else {
+                self.log("⚠️ [按需识图] 未能在本地缓存/网络中提取到图片文件，按文本摘要继续回复");
+            }
         }
 
         let prompt = self.prompt_assembler.assemble(
@@ -947,6 +957,14 @@ impl BridgeCoordinator {
         KEYWORDS.iter().any(|kw| lower.contains(kw))
     }
 
+    pub(crate) fn should_fallback_to_context_media(
+        is_proactive: bool,
+        visual_intent: bool,
+        explicit_quote_media: bool,
+    ) -> bool {
+        (is_proactive || visual_intent) && !explicit_quote_media
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_vision_images_for_turn(
         &self,
@@ -1000,6 +1018,7 @@ impl BridgeCoordinator {
                 &cur_msg.server_id,
                 cur_msg.create_time,
                 cur_body,
+                &cur_msg.packed_info_data,
                 is_direct_emoji,
             );
             let lbl = if is_direct_emoji {
@@ -1018,9 +1037,13 @@ impl BridgeCoordinator {
         }
 
         // 2. Quoted image or sticker
+        let mut explicit_quote_media = false;
         if let Some(qi) = quote_info {
             let is_q_emoji = qi.ref_type == "47" || qi.ref_content.contains("<emoji");
             let is_q_img = qi.ref_type == "3" || qi.ref_content.contains("<img");
+            if is_q_img || is_q_emoji {
+                explicit_quote_media = true;
+            }
             if (is_q_img || is_q_emoji) && results.len() < MAX_IMAGES {
                 let ref_ct = qi.ref_createtime.trim().parse::<f64>().unwrap_or(0.0);
                 let p = self.wechat_worker.resolve_message_image(
@@ -1029,6 +1052,7 @@ impl BridgeCoordinator {
                     &qi.ref_svrid,
                     ref_ct,
                     &qi.ref_content,
+                    &[],
                     is_q_emoji,
                 );
                 let lbl = if is_q_emoji {
@@ -1073,6 +1097,7 @@ impl BridgeCoordinator {
                         &cached.svrid,
                         cached.create_time,
                         &cached.raw_content,
+                        &cached.packed_info_data,
                         cached.is_emoji,
                     );
                     let lbl = if cached.is_emoji {
@@ -1092,8 +1117,9 @@ impl BridgeCoordinator {
             }
         }
 
-        // 4. Recent context images/emojis in group or private window (strictly on-demand)
-        if is_proactive || visual_intent {
+        // 4. Recent context images/emojis in group or private window (strictly on-demand; never substitute when an explicit quoted image/emoji failed)
+        if Self::should_fallback_to_context_media(is_proactive, visual_intent, explicit_quote_media)
+        {
             for m in ctx_media_msgs.iter().rev() {
                 if results.len() >= MAX_IMAGES {
                     break;
@@ -1124,6 +1150,7 @@ impl BridgeCoordinator {
                     &m.server_id,
                     m.create_time,
                     &body,
+                    &m.packed_info_data,
                     is_emo,
                 );
                 let kind = if is_emo { "表情包" } else { "图片" };
@@ -1429,6 +1456,7 @@ impl BridgeCoordinator {
                         server_id: String::new(),
                         status: 0,
                         origin_source: 0,
+                        packed_info_data: Vec::new(),
                     };
                     let vision_images = coord.collect_vision_images_for_turn(
                         &chat_id,
@@ -1526,6 +1554,7 @@ mod tests {
                 server_id: format!("srv_{}", idx + 1),
                 status: 3,
                 origin_source: 2,
+                packed_info_data: Vec::new(),
             });
         }
 
@@ -1546,5 +1575,79 @@ mod tests {
         assert!(!BridgeCoordinator::has_visual_intent("今晚吃啥"));
         assert!(BridgeCoordinator::has_visual_intent("小皇看看这张图啥意思"));
         assert!(BridgeCoordinator::has_visual_intent("刚刚那个表情包太搞了"));
+    }
+
+    #[test]
+    fn test_quoted_image_failure_does_not_fallback_to_unrelated_emoji() {
+        let _guard = runtime_paths::TEST_DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().to_string_lossy().to_string();
+        runtime_paths::set_data_dir_override(Some(&p));
+
+        assert!(!BridgeCoordinator::should_fallback_to_context_media(false, true, true));
+        assert!(BridgeCoordinator::should_fallback_to_context_media(false, true, false));
+        assert!(BridgeCoordinator::should_fallback_to_context_media(true, false, false));
+
+        let coord = BridgeCoordinator::new();
+        let qi = parsers::QuoteInfo {
+            title: "让你品鉴一下图中的车牌".to_string(),
+            ref_type: "3".to_string(),
+            ref_svrid: "999999999".to_string(),
+            ref_fromusr: "wxid_north".to_string(),
+            ref_chatusr: "47306937811@chatroom".to_string(),
+            ref_display: "苏漠北".to_string(),
+            ref_content: "[图片]".to_string(),
+            ref_createtime: "1796792000".to_string(),
+        };
+        let cur_msg = WeChatMessage {
+            username: "47306937811@chatroom".to_string(),
+            sender_username: String::new(),
+            local_id: 2900,
+            local_type: 49,
+            content: "让你品鉴一下图中的车牌".to_string(),
+            raw_content: String::new(),
+            create_time: 1796792061.0,
+            sort_seq: 1796792061000,
+            server_id: "2900001".to_string(),
+            status: 3,
+            origin_source: 2,
+            packed_info_data: Vec::new(),
+        };
+        let unrelated_ctx_emoji = WeChatMessage {
+            username: "47306937811@chatroom".to_string(),
+            sender_username: "wxid_other".to_string(),
+            local_id: 2899,
+            local_type: 47,
+            content: "[动画表情]".to_string(),
+            raw_content: "<msg><emoji md5=\"d6c1cf665a8900001111222233334444\" /></msg>".to_string(),
+            create_time: 1796792050.0,
+            sort_seq: 1796792050000,
+            server_id: "2899001".to_string(),
+            status: 3,
+            origin_source: 2,
+            packed_info_data: Vec::new(),
+        };
+
+        let images = coord.collect_vision_images_for_turn(
+            "47306937811@chatroom",
+            "wxid_sender",
+            &cur_msg,
+            "",
+            false,
+            false,
+            Some(&qi),
+            &[unrelated_ctx_emoji],
+            true,
+            false,
+            "让你品鉴一下图中的车牌",
+        );
+        assert!(
+            images.is_empty(),
+            "failed quoted [图片] must not fall back to unrelated context emoji"
+        );
+
+        runtime_paths::set_data_dir_override(None);
     }
 }

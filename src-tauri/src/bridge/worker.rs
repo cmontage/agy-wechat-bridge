@@ -8,7 +8,7 @@ use crate::core::config_manager::ConfigManager;
 use chrono::{Local, Timelike};
 use rand::Rng;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,11 +109,36 @@ impl WeChatWorker {
 
         let nick = db.get_self_nickname();
         let wxid = db.wxid.clone();
+        let acc_dir = db.account_dir.clone();
         *self.my_wxid.write().unwrap() = wxid.clone();
         *self.my_nickname.write().unwrap() = nick.clone();
         *self.db.write().unwrap() = Some(db);
         self.is_connected.store(true, Ordering::Relaxed);
+        let _ = self.ensure_v2_image_keys(Some(&acc_dir));
         (true, format!("成功连接微信 (wxid: {}, 昵称: {})", wxid, if nick.is_empty() { "未获取" } else { &nick }))
+    }
+
+    pub fn ensure_v2_image_keys(
+        &self,
+        account_dir: Option<&Path>,
+    ) -> (Option<[u8; 16]>, Option<u8>) {
+        let (mut aes_str_opt, mut xor_opt) = self.key_store.get_image_keys();
+        if aes_str_opt.is_none() {
+            if let Some(found_aes) = os_backend::extract_v2_image_aes_key() {
+                self.key_store.set_image_keys(Some(&found_aes), None);
+                aes_str_opt = Some(found_aes);
+            }
+        }
+        let aes_bytes = aes_str_opt
+            .as_deref()
+            .and_then(media_resolver::parse_v2_aes_key_bytes);
+        if let (Some(ref k), None, Some(acc)) = (&aes_bytes, xor_opt, account_dir) {
+            if let Some(found_xor) = media_resolver::detect_account_xor_key(acc, k) {
+                self.key_store.set_image_keys(None, Some(found_xor));
+                xor_opt = Some(found_xor);
+            }
+        }
+        (aes_bytes, xor_opt)
     }
 
     pub fn start_listener<F>(&self, on_message: F) -> bool
@@ -201,19 +226,21 @@ impl WeChatWorker {
         svrid: &str,
         create_time: f64,
         raw_xml: &str,
+        packed_info: &[u8],
         is_emoji: bool,
     ) -> Option<PathBuf> {
-        if chat_id.is_empty() && raw_xml.is_empty() {
+        if chat_id.is_empty() && raw_xml.is_empty() && packed_info.is_empty() {
             return None;
         }
         let db_opt = self.db.read().unwrap().clone();
         let mut resolved_lid = local_id.filter(|&v| v > 0);
         let mut resolved_ct = create_time;
         let mut resolved_xml = raw_xml.to_string();
+        let mut resolved_packed = packed_info.to_vec();
         let mut resolved_emoji = is_emoji || resolved_xml.contains("<emoji");
 
         if let Some(ref db) = db_opt {
-            if (resolved_lid.is_none() || resolved_xml.is_empty())
+            if (resolved_lid.is_none() || resolved_xml.is_empty() || resolved_packed.is_empty())
                 && (!svrid.trim().is_empty() || resolved_ct > 0.0)
             {
                 if let Some(looked) = db.lookup_message_by_svrid(chat_id, svrid, resolved_ct) {
@@ -223,8 +250,14 @@ impl WeChatWorker {
                     if resolved_ct <= 0.0 && looked.create_time > 0.0 {
                         resolved_ct = looked.create_time;
                     }
-                    if resolved_xml.is_empty() && !looked.raw_content.is_empty() {
+                    if !looked.raw_content.is_empty()
+                        && (resolved_xml.is_empty()
+                            || (!resolved_xml.contains("<img") && looked.raw_content.contains("<img")))
+                    {
                         resolved_xml = looked.raw_content;
+                    }
+                    if resolved_packed.is_empty() && !looked.packed_info_data.is_empty() {
+                        resolved_packed = looked.packed_info_data;
                     }
                     if looked.local_type == 47 || resolved_xml.contains("<emoji") {
                         resolved_emoji = true;
@@ -234,13 +267,17 @@ impl WeChatWorker {
         }
 
         let acc_dir = db_opt.as_ref().map(|d| d.account_dir.as_path());
+        let (v2_aes, v2_xor) = self.ensure_v2_image_keys(acc_dir);
         media_resolver::resolve_image_for_message(
             acc_dir,
             chat_id,
             resolved_lid,
             resolved_ct,
             &resolved_xml,
+            &resolved_packed,
             resolved_emoji,
+            v2_aes.as_ref(),
+            v2_xor,
         )
     }
 
@@ -543,6 +580,40 @@ impl WeChatWorker {
         let (ok, msg) = self.connect();
         let wxid = self.my_wxid.read().unwrap().clone();
         let nick = self.my_nickname.read().unwrap().clone();
-        os_backend::diagnose_environment(ok, &wxid, &nick, &msg, &db_res)
+        let mut lines = os_backend::diagnose_environment(ok, &wxid, &nick, &msg, &db_res);
+        let acc_dir = self.db.read().unwrap().as_ref().map(|d| d.account_dir.clone());
+        let (v2_aes, v2_xor) = self.ensure_v2_image_keys(acc_dir.as_deref());
+        let (aes_raw_opt, _) = self.key_store.get_image_keys();
+        if let Some(aes_key) = v2_aes {
+            let masked = aes_raw_opt
+                .as_deref()
+                .filter(|s| s.len() >= 8)
+                .map(|s| format!("{}***", &s[..8]))
+                .unwrap_or_else(|| "已就绪".to_string());
+            let xor_desc = v2_xor
+                .map(|x| format!("0x{:02X}", x))
+                .unwrap_or_else(|| "待探测".to_string());
+            lines.push(format!("✔ V2 图片密钥: AES={} | XOR={}", masked, xor_desc));
+            if let Some(acc) = acc_dir.as_deref() {
+                match media_resolver::verify_v2_image_keys_on_account(acc, &aes_key, v2_xor) {
+                    Ok((sample, ext, w, h)) => {
+                        let fname = sample
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("sample.dat");
+                        lines.push(format!(
+                            "✔ V2 图片实时解码验真: 通过 ({} -> {} {}x{})",
+                            fname, ext, w, h
+                        ));
+                    }
+                    Err(e) => {
+                        lines.push(format!("⚠ V2 图片实时解码验真: {}", e));
+                    }
+                }
+            }
+        } else if ok {
+            lines.push("✘ V2 图片 AES 密钥: 尚未提取（请确认微信运行且同用户权限可读 /proc/<pid>/mem）".to_string());
+        }
+        lines
     }
 }

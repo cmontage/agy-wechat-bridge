@@ -1441,3 +1441,7 @@ pub fn diagnose_environment(
     }
     lines
 }
+
+pub fn extract_v2_image_aes_key() -> Option<String> {
+    crate::bridge::linux_ptrace::extract_v2_image_aes_key_from_wechat_pid()
+}

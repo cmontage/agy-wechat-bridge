@@ -48,6 +48,8 @@ pub struct WeChatMessage {
     pub server_id: String,
     pub status: i64,
     pub origin_source: i64,
+    #[serde(default)]
+    pub packed_info_data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -58,6 +60,10 @@ pub struct KeyStoreData {
     pub master_key: String,
     #[serde(default)]
     pub passphrase: String,
+    #[serde(default)]
+    pub image_aes_key: String,
+    #[serde(default)]
+    pub image_xor_key: Option<u8>,
 }
 
 #[derive(Clone)]
@@ -150,6 +156,36 @@ impl WeChatKeyStore {
             }
         }
         self.save();
+    }
+
+    pub fn get_image_keys(&self) -> (Option<String>, Option<u8>) {
+        let guard = self.data.read().unwrap();
+        let aes = guard.image_aes_key.trim().to_string();
+        let aes_opt = if aes.is_empty() { None } else { Some(aes) };
+        (aes_opt, guard.image_xor_key)
+    }
+
+    pub fn set_image_keys(&self, aes_key: Option<&str>, xor_key: Option<u8>) {
+        let mut changed = false;
+        {
+            let mut guard = self.data.write().unwrap();
+            if let Some(k) = aes_key {
+                let k = k.trim();
+                if !k.is_empty() && guard.image_aes_key != k {
+                    guard.image_aes_key = k.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(x) = xor_key {
+                if guard.image_xor_key != Some(x) {
+                    guard.image_xor_key = Some(x);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save();
+        }
     }
 
     pub fn import_keys(
@@ -1513,6 +1549,11 @@ impl WeChatDb {
         let origin_source = get_i64("origin_source", 0);
         let create_time = get_f64("create_time", 0.0);
         let sort_seq = get_i64("sort_seq", (create_time * 1000.0) as i64);
+        let packed_info_data = r
+            .get::<_, Option<Vec<u8>>>("packed_info_data")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let server_id = r
             .get::<_, Option<i64>>("server_id")
             .ok()
@@ -1541,6 +1582,7 @@ impl WeChatDb {
             server_id,
             status,
             origin_source,
+            packed_info_data,
         })
     }
 
